@@ -1,0 +1,568 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+from collections import OrderedDict
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+import numpy as np
+from PIL import Image
+
+_EXPANSION_CACHE: OrderedDict[tuple[str, tuple[str, ...], str], list[str]] = OrderedDict()
+_EXPANSION_CACHE_MAX = 128
+_LAST_VLM_ERROR: str | None = None
+
+_VLM_NAME_HINTS = (
+    "vl",
+    "vision",
+    "llava",
+    "pixtral",
+    "minicpm",
+    "internvl",
+    "molmo",
+    "moondream",
+    "smolvlm",
+    "paligemma",
+    "gemma-3",
+    "gemma3",
+    "phi-3.5-vision",
+    "phi-4-multimodal",
+    "janus",
+    "florence",
+)
+
+
+def get_last_vlm_error() -> str | None:
+    return _LAST_VLM_ERROR
+
+
+class LMStudioError(RuntimeError):
+    """Raised when LM Studio is unreachable or returns an invalid response."""
+
+
+def _normalize_base_url(base_url: str) -> str:
+    return (base_url or "http://localhost:1234").strip().rstrip("/")
+
+
+async def list_models(base_url: str) -> dict[str, Any]:
+    """Query GET /v1/models from LM Studio with a short timeout."""
+    url = f"{_normalize_base_url(base_url)}/v1/models"
+    try:
+        async with httpx.AsyncClient(timeout=3.5) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            data = resp.json()
+        raw_models = data.get("data", [])
+        model_ids = [
+            str(m["id"]) for m in raw_models if isinstance(m, dict) and m.get("id")
+        ]
+        return {"connected": True, "models": model_ids, "error": None}
+    except Exception as exc:
+        return {"connected": False, "models": [], "error": str(exc)}
+
+
+async def get_embeddings(
+    base_url: str,
+    texts: list[str],
+    model: str,
+    *,
+    batch_size: int = 16,
+) -> list[np.ndarray]:
+    """Generate float32 embeddings via POST /v1/embeddings."""
+    if not texts:
+        return []
+    if not model:
+        raise LMStudioError("Aucun modèle d'embeddings configuré.")
+
+    url = f"{_normalize_base_url(base_url)}/v1/embeddings"
+    vectors: list[np.ndarray] = []
+
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            for i in range(0, len(texts), batch_size):
+                batch = [t[:8000] if t else " " for t in texts[i : i + batch_size]]
+                resp = await client.post(
+                    url,
+                    json={"model": model, "input": batch},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                items = sorted(payload.get("data", []), key=lambda x: x.get("index", 0))
+                if len(items) != len(batch):
+                    raise LMStudioError(
+                        f"Nombre de vecteurs inattendu ({len(items)} != {len(batch)})."
+                    )
+                for item in items:
+                    vec = np.asarray(item["embedding"], dtype=np.float32)
+                    vectors.append(vec)
+        return vectors
+    except LMStudioError:
+        raise
+    except Exception as exc:
+        raise LMStudioError(f"Erreur LM Studio (/v1/embeddings): {exc}") from exc
+
+
+async def get_single_embedding(
+    base_url: str, text: str, model: str
+) -> np.ndarray | None:
+    """Return a single query embedding or None if LM Studio is offline."""
+    try:
+        vecs = await get_embeddings(base_url, [text], model, batch_size=1)
+        return vecs[0] if vecs else None
+    except LMStudioError:
+        return None
+
+
+def clear_lmstudio_caches() -> None:
+    global _LAST_VLM_ERROR
+    _EXPANSION_CACHE.clear()
+    _LAST_VLM_ERROR = None
+
+
+def _is_vlm_name(model_id: str) -> bool:
+    low = model_id.lower()
+    return any(hint in low for hint in _VLM_NAME_HINTS)
+
+
+def pick_chat_model(available_models: list[str], configured_model: str) -> str:
+    """Return configured chat model or auto-select a loaded text chat model."""
+    if configured_model and configured_model.strip():
+        return configured_model.strip()
+    non_embed = [m for m in available_models if "embed" not in m.lower()]
+    for mid in non_embed:
+        if not _is_vlm_name(mid):
+            return mid
+    return non_embed[0] if non_embed else ""
+
+
+def pick_vlm_model(available_models: list[str], configured_model: str) -> str:
+    """Return configured VLM model or auto-select a loaded vision-capable model."""
+    if configured_model and configured_model.strip():
+        return configured_model.strip()
+    non_embed = [m for m in available_models if "embed" not in m.lower()]
+    for mid in non_embed:
+        if _is_vlm_name(mid):
+            return mid
+    return non_embed[0] if non_embed else ""
+
+
+def _extract_message_text(message: dict[str, Any], *, allow_reasoning_fallback: bool = True) -> str:
+    raw = message.get("content", "")
+    if isinstance(raw, list):
+        parts = [
+            str(p.get("text", ""))
+            for p in raw
+            if isinstance(p, dict) and p.get("type") in ("text", "output_text")
+        ]
+        text = " ".join(parts)
+    else:
+        text = str(raw or "")
+
+    # Strip complete <think>...</think> blocks emitted by reasoning models
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    # Strip trailing unclosed <think>... if something existed before it
+    before_open_think = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL).strip()
+    if before_open_think:
+        return before_open_think
+
+    if not allow_reasoning_fallback:
+        return ""
+
+    # Fallback: some thinking models put everything in reasoning_content or an unclosed <think>
+    reasoning = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
+    if reasoning:
+        return reasoning
+    if "<think>" in text:
+        inner = re.sub(r"</?think>", "", text).strip()
+        if inner:
+            return inner
+    return ""
+
+
+_REASONING_NAME_HINTS = ("qwen3", "lfm3", "deepseek-r1", "qwq", "thinking", "reasoning", "gpt-oss")
+
+
+def is_reasoning_model(model_id: str) -> bool:
+    low = (model_id or "").lower()
+    return any(hint in low for hint in _REASONING_NAME_HINTS)
+
+
+def _apply_fast_thinking_hint(
+    messages: list[dict[str, Any]], model: str, fast_mode: bool
+) -> list[dict[str, Any]]:
+    """Disable extended reasoning overhead on Qwen3-family models when fast_mode is enabled."""
+    if not fast_mode or "qwen3" not in (model or "").lower() or not messages:
+        return messages
+    cloned = [dict(m) for m in messages]
+    last = cloned[-1]
+    content = last.get("content")
+    if isinstance(content, str):
+        if "/no_think" not in content:
+            last["content"] = f"{content}\n/no_think"
+    elif isinstance(content, list):
+        new_parts = [dict(p) if isinstance(p, dict) else p for p in content]
+        for p in new_parts:
+            if isinstance(p, dict) and p.get("type") == "text":
+                txt = str(p.get("text", ""))
+                if "/no_think" not in txt:
+                    p["text"] = f"{txt}\n/no_think"
+                break
+        last["content"] = new_parts
+    return cloned
+
+
+async def chat_completion(
+    base_url: str,
+    messages: list[dict[str, Any]],
+    model: str,
+    *,
+    temperature: float = 0.2,
+    max_tokens: int = 2048,
+    timeout: float = 120.0,
+    fast_mode: bool = True,
+) -> str:
+    """Call POST /v1/chat/completions and return assistant text."""
+    if not model:
+        raise LMStudioError("Aucun modèle de chat chargé ou configuré dans LM Studio.")
+
+    url = f"{_normalize_base_url(base_url)}/v1/chat/completions"
+    prepared_messages = _apply_fast_thinking_hint(messages, model, fast_mode)
+
+    async def _post_once(req_messages: list[dict[str, Any]], req_max_tokens: int) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(
+                url,
+                json={
+                    "model": model,
+                    "messages": req_messages,
+                    "temperature": temperature,
+                    "max_tokens": req_max_tokens,
+                },
+            )
+            if resp.status_code >= 400:
+                detail = ""
+                try:
+                    err_json = resp.json()
+                    if isinstance(err_json.get("error"), dict):
+                        detail = str(err_json["error"].get("message", ""))
+                    elif err_json.get("error"):
+                        detail = str(err_json["error"])
+                except Exception:
+                    detail = resp.text[:250]
+                raise LMStudioError(
+                    f"HTTP {resp.status_code} de LM Studio : {detail or resp.reason_phrase}"
+                )
+            return resp.json()
+
+    try:
+        data = await _post_once(prepared_messages, max_tokens)
+        choices = data.get("choices") or []
+        if not choices:
+            raise LMStudioError("Réponse vide de LM Studio (/v1/chat/completions).")
+
+        choice0 = choices[0]
+        msg = choice0.get("message") or {}
+        finish_reason = str(choice0.get("finish_reason") or "")
+        strict_content = _extract_message_text(msg, allow_reasoning_fallback=False)
+
+        # If a thinking model hit max_tokens inside <think>/reasoning before emitting content, retry once
+        if not strict_content and finish_reason == "length" and max_tokens < 4096:
+            retry_msgs = [
+                {"role": "system", "content": "Donne directement la réponse finale concise sans long raisonnement."},
+                *messages,
+            ]
+            try:
+                data2 = await _post_once(retry_msgs, 4096)
+                choices2 = data2.get("choices") or []
+                if choices2:
+                    choice0 = choices2[0]
+                    msg = choice0.get("message") or {}
+                    finish_reason = str(choice0.get("finish_reason") or "")
+            except LMStudioError:
+                pass
+
+        content = _extract_message_text(msg, allow_reasoning_fallback=True)
+        if not content:
+            content = str(choice0.get("text") or "").strip()
+        if not content:
+            raise LMStudioError(
+                f"Réponse texte vide renvoyée par « {model} » (finish_reason={finish_reason or 'unknown'})."
+            )
+        return content
+    except LMStudioError:
+        raise
+    except Exception as exc:
+        raise LMStudioError(f"Erreur LM Studio (/v1/chat/completions): {exc}") from exc
+
+
+async def stream_chat_completion(
+    base_url: str,
+    messages: list[dict[str, Any]],
+    model: str,
+    *,
+    temperature: float = 0.2,
+    max_tokens: int = 1024,
+    timeout: float = 120.0,
+    fast_mode: bool = True,
+    max_visible_chars: int = 650,
+) -> AsyncIterator[str]:
+    """Stream text tokens from LM Studio POST /v1/chat/completions (SSE)."""
+    if not model:
+        raise LMStudioError("Aucun modèle de chat chargé ou configuré dans LM Studio.")
+
+    url = f"{_normalize_base_url(base_url)}/v1/chat/completions"
+    prepared_messages = _apply_fast_thinking_hint(messages, model, fast_mode)
+    emitted_content = False
+    reasoning_buf: list[str] = []
+    raw_content_buf = ""
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            async with client.stream(
+                "POST",
+                url,
+                json={
+                    "model": model,
+                    "messages": prepared_messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "stream": True,
+                },
+            ) as resp:
+                if resp.status_code >= 400:
+                    raw_err = (await resp.aread()).decode("utf-8", errors="ignore")
+                    raise LMStudioError(
+                        f"HTTP {resp.status_code} de LM Studio : {raw_err[:250] or resp.reason_phrase}"
+                    )
+
+                async for line in resp.aiter_lines():
+                    line = line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                    except Exception:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if piece:
+                        piece_str = str(piece)
+                        emitted_content = True
+                        raw_content_buf += piece_str
+                        yield piece_str
+
+                        # In fast_mode, stop early on sentence end once visible summary is long enough
+                        if fast_mode and max_visible_chars > 0:
+                            visible = re.sub(
+                                r"<think>[\s\S]*?</think>", "", raw_content_buf
+                            )
+                            if "<think>" not in visible and len(visible.strip()) >= max_visible_chars:
+                                if piece_str.rstrip().endswith((".", "!", "?", "\n")):
+                                    break
+                    else:
+                        r_piece = delta.get("reasoning_content") or delta.get("reasoning")
+                        if r_piece:
+                            reasoning_buf.append(str(r_piece))
+
+        if not emitted_content and reasoning_buf:
+            full_r = "".join(reasoning_buf).strip()
+            if len(full_r) > 450:
+                tail = full_r[-450:]
+                sp = tail.find(" ")
+                full_r = ("…" + tail[sp + 1 :]) if sp > 0 else ("…" + tail)
+            yield full_r
+        elif not emitted_content:
+            raise LMStudioError(f"Réponse texte vide renvoyée par « {model} ».")
+    except LMStudioError:
+        raise
+    except Exception as exc:
+        raise LMStudioError(f"Erreur streaming LM Studio : {exc}") from exc
+
+
+def _prepare_vlm_image_data_uri(image_b64: str, max_width: int = 768) -> str:
+    """Resize large screenshots to <=896px wide JPEG for fast, reliable VLM inference."""
+    raw_payload = image_b64.split(",", 1)[1] if "," in image_b64 else image_b64
+    try:
+        raw_bytes = base64.b64decode(raw_payload)
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            rgb = img.convert("RGB")
+            if rgb.width > max_width:
+                new_h = max(1, int(rgb.height * (max_width / rgb.width)))
+                rgb = rgb.resize((max_width, new_h), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=75, optimize=True)
+            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"data:image/jpeg;base64,{encoded}"
+    except Exception:
+        return (
+            image_b64
+            if image_b64.startswith("data:")
+            else f"data:image/jpeg;base64,{raw_payload}"
+        )
+
+
+async def _describe_image_with_prompt(
+    base_url: str, image_b64: str, prompt: str, model: str, *, fast_mode: bool = True
+) -> str | None:
+    global _LAST_VLM_ERROR
+    if not image_b64 or not model:
+        _LAST_VLM_ERROR = "Image ou modèle VLM manquant."
+        return None
+    data_uri = _prepare_vlm_image_data_uri(image_b64, max_width=768 if fast_mode else 896)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": data_uri}},
+            ],
+        }
+    ]
+    try:
+        desc = await chat_completion(
+            base_url,
+            messages,
+            model,
+            temperature=0.1,
+            max_tokens=1536,
+            timeout=90.0,
+            fast_mode=fast_mode,
+        )
+        if not desc or not desc.strip():
+            _LAST_VLM_ERROR = f"Modèle VLM « {model} » : réponse vide."
+            return None
+        _LAST_VLM_ERROR = None
+        return desc.strip()
+    except LMStudioError as exc:
+        _LAST_VLM_ERROR = f"Modèle VLM « {model} » : {exc}"
+        return None
+
+
+async def describe_frame_vlm(
+    base_url: str,
+    image_b64: str,
+    title: str,
+    timestamp_sec: int,
+    model: str,
+    *,
+    fast_mode: bool = True,
+) -> str | None:
+    """Use an OpenAI-compatible VLM endpoint in LM Studio to describe a video frame."""
+    mins, secs = divmod(max(0, int(timestamp_sec)), 60)
+    prompt = (
+        f"Réponds uniquement en français. Décris de façon concise et factuelle (2 à 3 phrases) "
+        f"ce qui est visible sur cette capture de la vidéo YouTube « {title} » à {mins:02d}:{secs:02d}. "
+        f"Cite tout texte, code, schéma ou sujet important visible à l'écran."
+    )
+    return await _describe_image_with_prompt(
+        base_url, image_b64, prompt, model, fast_mode=fast_mode
+    )
+
+
+async def describe_web_image_vlm(
+    base_url: str,
+    image_b64: str,
+    title: str,
+    url: str,
+    model: str,
+    *,
+    fast_mode: bool = True,
+) -> str | None:
+    """Describe a web image or visual page in French using LM Studio VLM."""
+    prompt = (
+        f"Réponds uniquement en français. Décris en 2 à 3 phrases précises ce qui est visible "
+        f"sur les photos ou l'image principale de cette page (« {title} », {url}). "
+        f"Mentionne le thème général (ex : paysage, nature, montagne, mer, forêt, ville, portrait) "
+        f"ainsi que les éléments visuels principaux, les couleurs et tout texte lisible."
+    )
+    return await _describe_image_with_prompt(
+        base_url, image_b64, prompt, model, fast_mode=fast_mode
+    )
+
+
+async def expand_query_multilingual(
+    base_url: str,
+    query: str,
+    target_languages: list[str],
+    model: str,
+    *,
+    fast_mode: bool = True,
+) -> list[str]:
+    """Correct typos and translate a search query into target languages via LM Studio.
+
+    Results are cached in memory for identical (query, target_languages, model) tuples.
+    """
+    clean_q = (query or "").strip()
+    if not clean_q or not model:
+        return []
+
+    langs = tuple(sorted({lang.strip().lower() for lang in target_languages if lang.strip()}))
+    cache_key = (clean_q.lower(), langs, model)
+    if cache_key in _EXPANSION_CACHE:
+        _EXPANSION_CACHE.move_to_end(cache_key)
+        return list(_EXPANSION_CACHE[cache_key])
+
+    langs_desc = ", ".join(langs) if langs else "français, anglais, arabe"
+    prompt = (
+        f"Requête de recherche utilisateur : « {clean_q} »\n"
+        f"Langues cibles présentes dans l'historique : {langs_desc}.\n"
+        "Corrige les éventuelles fautes d'orthographe dans la langue d'origine, puis traduis "
+        "la requête dans les langues cibles demandées (par ex. français, anglais, arabe).\n"
+        "Réponds UNIQUEMENT par un tableau JSON de 2 à 4 chaînes courtes (sans explication ni markdown). "
+        'Exemple : ["coucher de soleil", "sunset", "غروب الشمس"]'
+    )
+    try:
+        raw = await chat_completion(
+            base_url,
+            [{"role": "user", "content": prompt}],
+            model,
+            temperature=0.0,
+            max_tokens=600,
+            timeout=18.0,
+            fast_mode=fast_mode,
+        )
+    except LMStudioError:
+        return []
+
+    variants: list[str] = []
+    # Try JSON array extraction first
+    match = re.search(r"\[.*\]", raw, flags=re.DOTALL)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, list):
+                variants = [str(item).strip() for item in parsed if str(item).strip()]
+        except Exception:
+            variants = []
+
+    if not variants:
+        for line in raw.splitlines():
+            cleaned = re.sub(r"^[\-\*\d\.\)\"\'\s]+|[\"\'\s,]+$", "", line).strip()
+            if cleaned and len(cleaned) <= 100:
+                variants.append(cleaned)
+
+    seen = {clean_q.lower()}
+    deduped: list[str] = []
+    for v in variants:
+        low = v.lower()
+        if low not in seen:
+            seen.add(low)
+            deduped.append(v)
+        if len(deduped) >= 4:
+            break
+
+    _EXPANSION_CACHE[cache_key] = deduped
+    if len(_EXPANSION_CACHE) > _EXPANSION_CACHE_MAX:
+        _EXPANSION_CACHE.popitem(last=False)
+
+    return list(deduped)

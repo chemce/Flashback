@@ -1,0 +1,15 @@
+# Python & uv
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime & user-specific local state
+backend/server.log
+backend/server.pid
+backend/storage_path.txt
+
+# Archives & OS files
+*.zip
+Thumbs.db
+.DS_Store

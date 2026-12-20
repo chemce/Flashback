@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Flashback — Mémoire locale intelligente</title>
+    <link rel="icon" type="image/png" href="icons/icon32.png" />
+    <link rel="stylesheet" href="styles.css?v=4" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Header -->
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="brand">
+            <img src="logo-1000.png" alt="Logo Flashback" class="brand-logo" />
+            <div class="brand-text">
+              <div class="brand-title-row">
+                <h1>Flashback</h1>
+                <kbd class="kbd-hint" title="Raccourci Chrome global">Alt+Shift+F</kbd>
+              </div>
+              <p class="subtitle">Mémoire visuelle &amp; RAG 100 % local</p>
+            </div>
+          </div>
+
+          <nav class="main-nav" aria-label="Navigation principale">
+            <button
+              id="navTimelineBtn"
+              class="nav-btn active"
+              data-view="timeline"
+              type="button"
+            >
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <polyline points="12 7 12 12 15.5 14" />
+              </svg>
+              <span>Frise &amp; Recherche</span>
+            </button>
+            <button
+              id="navSettingsBtn"
+              class="nav-btn"
+              data-view="settings"
+              type="button"
+            >
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
+              <span>Paramètres &amp; Stats</span>
+            </button>
+          </nav>
+
+          <div class="status-cluster">
+            <div class="status-pill" id="backendStatusPill" title="Serveur local Python FastAPI">
+              <span class="dot offline" id="backendDot"></span>
+              <span id="backendStatusText">Backend : ...</span>
+            </div>
+            <button
+              class="status-pill status-pill-btn"
+              id="lmStatusPill"
+              type="button"
+              title="Configurer ou télécharger les modèles IA locaux (avec ou sans LM Studio)"
+            >
+              <span class="dot offline" id="lmDot"></span>
+              <span id="lmStatusText">Moteur IA : ...</span>
+            </button>
+            <button id="togglePauseBtn" class="btn btn-outline btn-sm" type="button">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="6" y="4" width="4" height="16" rx="1" />
+                <rect x="14" y="4" width="4" height="16" rx="1" />
+              </svg>
+              <span id="togglePauseLabel">Pause capture</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Action / Reindex Banners -->
+      <div class="container banners-wrap">
+        <section id="setupBanner" class="banner banner-info hidden" role="status">
+          <div class="banner-body">
+            <strong>Premier lancement : aucun modèle IA actif détecté.</strong>
+            <span>Téléchargez directement des modèles intégrés (Embeddings, Chat, Vision) sans LM Studio, ou lancez LM Studio.</span>
+          </div>
+          <div class="banner-actions">
+            <button id="openModelManagerFromBannerBtn" class="btn btn-primary btn-sm" type="button">
+              Télécharger des modèles
+            </button>
+            <button id="dismissSetupBannerBtn" class="btn btn-ghost btn-sm" type="button">
+              Plus tard
+            </button>
+          </div>
+        </section>
+
+        <section id="reindexBanner" class="banner banner-warning hidden" role="status">
+          <div class="banner-body">
+            <strong>Changement de modèle d'embeddings détecté.</strong>
+            <span id="reindexBannerMsg"></span>
+          </div>
+          <div class="banner-actions">
+            <button id="bannerReindexBtn" class="btn btn-primary btn-sm" type="button">
+              Ré-indexer toute la base
+            </button>
+          </div>
+        </section>
+
+        <section id="pendingBanner" class="banner banner-info hidden" role="status">
+          <div class="banner-body">
+            <strong id="pendingCountText">0 élément(s) en attente d'indexation.</strong>
+            <span>Indexez ces captures dès que LM Studio est prêt.</span>
+          </div>
+          <div class="banner-actions">
+            <button id="embedPendingBtn" class="btn btn-primary btn-sm" type="button">
+              Indexer en attente
+            </button>
+          </div>
+        </section>
+
+        <section id="vlmPendingBanner" class="banner banner-info hidden" role="status">
+          <div class="banner-body">
+            <strong id="vlmPendingText">0 capture(s) sans description visuelle VLM.</strong>
+            <span>Décrivez ces captures visuelles pour les retrouver par leur contenu.</span>
+          </div>
+          <div class="banner-actions">
+            <button id="vlmEnrichBtn" class="btn btn-primary btn-sm" type="button">
+              Analyser les images (VLM)
+            </button>
+            <button id="vlmDismissBtn" class="btn btn-ghost btn-sm" type="button">
+              Ignorer
+            </button>
+          </div>
+        </section>
+
+        <section id="progressBanner" class="banner banner-progress hidden" role="status">
+          <div class="progress-head">
+            <strong id="progressLabel">Traitement en cours...</strong>
+            <span id="progressNumbers" class="tabular-nums">0 / 0</span>
+          </div>
+          <div class="progress-track">
+            <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <small id="progressSubtext" class="progress-subtext"></small>
+        </section>
+      </div>
+
+      <!-- TIMELINE & SEARCH VIEW -->
+      <main id="timelineView" class="container view-section">
+        <!-- Search Hero Card -->
+        <section id="searchPanel" class="search-panel card">
+          <form id="searchForm" class="search-form">
+            <div class="search-input-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <input
+                id="searchInput"
+                type="search"
+                autocomplete="off"
+                placeholder="Rechercher un souvenir, taper site:github.com ou poser une question..."
+                aria-label="Recherche Flashback"
+              />
+              <button
+                id="clearSearchBtn"
+                class="icon-btn hidden"
+                type="button"
+                title="Effacer la recherche"
+                aria-label="Effacer la recherche"
+              >
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+            </div>
+
+            <div class="mode-switch" role="group" aria-label="Mode de recherche">
+              <button
+                type="button"
+                class="mode-btn active"
+                data-mode="search"
+                id="modeSearchBtn"
+              >
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                </svg>
+                <span>Recherche rapide</span>
+              </button>
+              <button
+                type="button"
+                class="mode-btn"
+                data-mode="ask"
+                id="modeAskBtn"
+              >
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
+                <span>Réponse IA (RAG)</span>
+              </button>
+            </div>
+
+            <button id="submitSearchBtn" class="btn btn-primary" type="submit">
+              <span id="submitSearchSpinner" class="btn-spinner hidden" aria-hidden="true"></span>
+              <span id="submitSearchLabel">Rechercher</span>
+            </button>
+          </form>
+
+          <div id="searchLoadingStrip" class="search-loading-strip hidden" role="status" aria-live="polite">
+            <div class="search-loading-bar">
+              <div class="search-loading-runner"></div>
+            </div>
+            <div class="search-loading-caption">
+              <span class="btn-spinner btn-spinner-blue" aria-hidden="true"></span>
+              <span id="searchLoadingLabel">Envoi de la demande...</span>
+            </div>
+            <ol id="searchStages" class="search-stages" aria-label="Étapes en cours"></ol>
+          </div>
+
+          <!-- Filters Toolbar -->
+          <div class="filters-grid">
+            <!-- Domain + Type + Export row -->
+            <div class="filters-primary-row">
+              <div class="filter-field">
+                <label for="domainFilterSelect" class="filter-label">
+                  <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="10" />
+                    <line x1="2" y1="12" x2="22" y2="12" />
+                    <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+                  </svg>
+                  <span>Domaine</span>
+                </label>
+                <div class="domain-select-wrap">
+                  <select id="domainFilterSelect" class="select-compact" aria-label="Filtrer par domaine">
+                    <option value="">Tous les sites</option>
+                  </select>
+                  <button
+                    id="clearDomainBtn"
+                    class="chip-clear hidden"
+                    type="button"
+                    title="Réinitialiser le filtre domaine"
+                  >
+                    &times;
+                  </button>
+                </div>
+              </div>
+
+              <div class="filter-field">
+                <span class="filter-label">Source</span>
+                <div class="chip-group" id="typeFilters">
+                  <button type="button" class="chip active" data-type="all">Tous</button>
+                  <button type="button" class="chip" data-type="web">Web</button>
+                  <button type="button" class="chip" data-type="video">Vidéo</button>
+                  <button type="button" class="chip" data-type="youtube">YouTube</button>
+                  <button type="button" class="chip" data-type="pdf">PDF</button>
+                </div>
+              </div>
+
+              <div class="export-group">
+                <button
+                  id="exportMdBtn"
+                  class="btn btn-outline btn-xs"
+                  type="button"
+                  title="Exporter les captures filtrées en Markdown"
+                >
+                  <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                  </svg>
+                  <span>Export .md</span>
+                </button>
+                <button
+                  id="exportJsonBtn"
+                  class="btn btn-outline btn-xs"
+                  type="button"
+                  title="Exporter les captures filtrées en JSON"
+                >
+                  <span>.json</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Auto-Tags Row -->
+            <div class="filters-tags-row">
+              <span class="filter-label">Thèmes</span>
+              <div class="chip-group scrollable-chips" id="tagFilters">
+                <button type="button" class="chip active" data-tag="all">Tous</button>
+                <button type="button" class="chip" data-tag="Code & Dev">Code &amp; Dev</button>
+                <button type="button" class="chip" data-tag="IA & Data">IA &amp; Data</button>
+                <button type="button" class="chip" data-tag="Vidéo">Vidéo</button>
+                <button type="button" class="chip" data-tag="PDF">PDF</button>
+                <button type="button" class="chip" data-tag="Image">Image</button>
+                <button type="button" class="chip" data-tag="Lecture">Lecture</button>
+                <button type="button" class="chip" data-tag="Shopping">Shopping</button>
+                <button type="button" class="chip" data-tag="Web">Web</button>
+              </div>
+            </div>
+
+            <!-- Interactive Date Timebar -->
+            <div class="timebar-box" id="timebarBox">
+              <div class="timebar-top">
+                <div class="timebar-title-group">
+                  <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+                    <line x1="16" y1="2" x2="16" y2="6" />
+                    <line x1="8" y1="2" x2="8" y2="6" />
+                    <line x1="3" y1="10" x2="21" y2="10" />
+                  </svg>
+                  <span class="filter-label">Timebar (30 derniers jours)</span>
+                  <span id="activeDateSummary" class="date-summary-pill">Tout l'historique</span>
+                </div>
+
+                <div class="timebar-controls">
+                  <div class="chip-group" id="dateFilters">
+                    <button type="button" class="chip active" data-date="all">Tout</button>
+                    <button type="button" class="chip" data-date="today">Aujourd'hui</button>
+                    <button type="button" class="chip" data-date="7d">7 j</button>
+                    <button type="button" class="chip" data-date="30d">30 j</button>
+                  </div>
+
+                  <div class="date-range-inputs">
+                    <label class="date-input-label" for="dateFromInput">Du</label>
+                    <input type="date" id="dateFromInput" class="date-input" aria-label="Date de début" />
+                    <label class="date-input-label" for="dateToInput">Au</label>
+                    <input type="date" id="dateToInput" class="date-input" aria-label="Date de fin" />
+                    <button
+                      id="resetDatesBtn"
+                      class="btn btn-ghost btn-xs hidden"
+                      type="button"
+                      title="Réinitialiser la plage de dates"
+                    >
+                      Effacer
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="timebar-histogram-wrap">
+                <div
+                  id="timebarHistogram"
+                  class="timebar-histogram"
+                  role="group"
+                  aria-label="Histogramme journalier d'activité"
+                ></div>
+                <div id="timebarAxisLabels" class="timebar-axis-labels">
+                  <span id="timebarStartLabel">Il y a 30 j</span>
+                  <span id="timebarMidLabel">Il y a 15 j</span>
+                  <span id="timebarEndLabel">Aujourd'hui</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Multi-Turn AI RAG Answer Panel -->
+        <section id="aiAnswerPanel" class="ai-panel card hidden" aria-live="polite">
+          <div class="ai-panel-header">
+            <div class="ai-header-left">
+              <span class="ai-badge">
+                <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 2L15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2z" />
+                </svg>
+                <span>Réponse IA (RAG local)</span>
+              </span>
+              <span id="aiModelUsed" class="ai-model-tag"></span>
+            </div>
+            <div class="ai-header-actions">
+              <button id="newRagChatBtn" class="btn btn-ghost btn-xs" type="button">
+                Nouvelle discussion
+              </button>
+              <button id="closeAiPanelBtn" class="btn btn-ghost btn-xs" type="button" aria-label="Fermer">
+                &times;
+              </button>
+            </div>
+          </div>
+
+          <div id="ragThread" class="rag-thread"></div>
+
+          <div id="aiSourcesWrap" class="ai-sources hidden">
+            <div class="ai-sources-title">Sources citées :</div>
+            <div id="aiSourcesList" class="ai-sources-list"></div>
+          </div>
+
+          <form id="ragFollowupForm" class="rag-followup-form">
+            <input
+              id="ragFollowupInput"
+              type="text"
+              placeholder="Poser une question de suivi sur ces souvenirs..."
+              autocomplete="off"
+              aria-label="Question de suivi"
+            />
+            <button id="ragFollowupSubmitBtn" class="btn btn-primary btn-sm" type="submit">
+              Envoyer
+            </button>
+          </form>
+        </section>
+
+        <!-- Results Header -->
+        <div class="results-bar">
+          <div class="results-summary-wrap">
+            <span id="resultsSpinner" class="btn-spinner btn-spinner-blue hidden" aria-hidden="true"></span>
+            <div id="resultsSummary" class="results-summary tabular-nums">Chargement de la frise...</div>
+          </div>
+          <div class="results-meta" id="resultsMeta"></div>
+        </div>
+
+        <!-- Timeline / Search Cards Grid -->
+        <section id="resultsGrid" class="cards-grid"></section>
+
+        <div id="emptyState" class="empty-state card hidden">
+          <svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <h3>Aucun souvenir trouvé</h3>
+          <p id="emptyStateHint">
+            Naviguez sur le web ou ajustez vos filtres (domaine, date, thème) pour voir vos captures.
+          </p>
+        </div>
+
+        <div class="load-more-wrap">
+          <button id="loadMoreBtn" class="btn btn-outline hidden" type="button">
+            Charger plus de captures
+          </button>
+        </div>
+      </main>
+
+      <!-- SETTINGS & STATS VIEW -->
+      <main id="settingsView" class="container view-section hidden">
+        <!-- Stats & Storage Dashboard -->
+        <section class="settings-card card stats-dashboard">
+          <div class="section-heading">
+            <h2>Statistiques &amp; Stockage local</h2>
+            <p>Vue d'ensemble en temps réel de votre mémoire locale Flashback.</p>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi-tile">
+              <span class="kpi-label">Total captures</span>
+              <strong class="kpi-value tabular-nums" id="statTotalCaptures">0</strong>
+              <span class="kpi-sub tabular-nums" id="statTotalChunks">0 chunks</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">Pages Web</span>
+              <strong class="kpi-value tabular-nums" id="statWebCount">0</strong>
+              <span class="kpi-sub">Articles &amp; sites</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">Vidéos</span>
+              <strong class="kpi-value tabular-nums" id="statYtCount">0</strong>
+              <span class="kpi-sub tabular-nums" id="statVideoBreakdown">YouTube, Reels, TikTok...</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">Documents PDF</span>
+              <strong class="kpi-value tabular-nums" id="statPdfCount">0</strong>
+              <span class="kpi-sub">PDF indexés</span>
+            </div>
+          </div>
+
+          <div class="storage-grid">
+            <div class="storage-card">
+              <div class="storage-header">
+                <strong>Espace disque utilisé</strong>
+                <span id="statTotalStorage" class="tabular-nums">0 Ko</span>
+              </div>
+              <div class="storage-bar" id="storageBar">
+                <div class="storage-seg seg-db" id="segDb" style="width: 34%"></div>
+                <div class="storage-seg seg-img" id="segImg" style="width: 33%"></div>
+                <div class="storage-seg seg-txt" id="segTxt" style="width: 33%"></div>
+              </div>
+              <div class="storage-legend">
+                <span><i class="legend-dot dot-db"></i> Base SQLite : <strong id="statDbSize" class="tabular-nums">0 Ko</strong></span>
+                <span><i class="legend-dot dot-img"></i> Miniatures : <strong id="statImagesSize" class="tabular-nums">0 Ko</strong></span>
+                <span><i class="legend-dot dot-txt"></i> Textes : <strong id="statTextSize" class="tabular-nums">0 Ko</strong></span>
+              </div>
+            </div>
+
+            <div class="storage-card">
+              <div class="storage-header">
+                <strong>Top domaines enregistrés</strong>
+                <span class="muted-small">Cliquez pour filtrer</span>
+              </div>
+              <div id="topDomainsList" class="top-domains-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Settings Form -->
+        <section class="settings-card card">
+          <div class="section-heading">
+            <h2>Configuration Flashback &amp; LM Studio</h2>
+            <p>Tous vos modèles et captures restent exclusivement sur cette machine.</p>
+          </div>
+
+          <form id="settingsForm" class="settings-form">
+            <div class="engine-manager-box">
+              <div class="engine-manager-left">
+                <strong>Moteur IA intégré (fonctionne sans LM Studio)</strong>
+                <span id="engineInlineStatus" class="muted-small">Vérification des modèles locaux...</span>
+              </div>
+              <button id="openModelManagerBtn" class="btn btn-primary btn-sm" type="button">
+                Gérer / Télécharger des modèles
+              </button>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label for="settingStorageDir">Dossier de stockage (Base SQLite, images, textes, modèles)</label>
+                <input id="settingStorageDir" type="text" placeholder="D:\Flashback" />
+                <small>Déplace automatiquement vos données et modèles si vous modifiez ce dossier.</small>
+              </div>
+
+              <div class="form-row">
+                <label for="settingAiBackend">Mode du moteur IA</label>
+                <select id="settingAiBackend">
+                  <option value="auto" selected>Automatique (Moteur intégré prioritaire, sinon LM Studio)</option>
+                  <option value="builtin">Moteur intégré Flashback uniquement (sans LM Studio)</option>
+                  <option value="lmstudio">LM Studio uniquement</option>
+                </select>
+                <small>En mode Automatique, Flashback bascule sans réglage selon ce qui est disponible.</small>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label for="settingLmUrl">URL de LM Studio</label>
+              <div class="inline-field">
+                <input id="settingLmUrl" type="url" placeholder="http://localhost:1234" />
+                <button id="refreshModelsBtn" class="btn btn-outline btn-sm" type="button">
+                  Rafraîchir les modèles
+                </button>
+              </div>
+              <small id="modelsStatusNote">Cliquez sur Rafraîchir pour détecter les modèles chargés dans LM Studio.</small>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label for="settingEmbedSelect">Modèle d'embeddings (vectorisation)</label>
+                <select id="settingEmbedSelect"></select>
+                <input
+                  id="settingEmbedManual"
+                  type="text"
+                  placeholder="Nom manuel (ex: text-embedding-nomic-embed-text-v1.5)"
+                />
+              </div>
+
+              <div class="form-row">
+                <label for="settingChatSelect">Modèle de chat / RAG</label>
+                <select id="settingChatSelect"></select>
+                <input
+                  id="settingChatManual"
+                  type="text"
+                  placeholder="Nom manuel (laisser vide = détection auto)"
+                />
+              </div>
+            </div>
+
+            <div class="form-row checkbox-row">
+              <label class="checkbox-label" for="settingFastAiMode">
+                <input id="settingFastAiMode" type="checkbox" />
+                <span>
+                  <strong>Mode IA rapide (Recommandé)</strong> — Réponses RAG synthétiques et tolérance multilingue accélérée.
+                </span>
+              </label>
+            </div>
+
+            <div class="form-row checkbox-row">
+              <label class="checkbox-label" for="settingVlmEnabled">
+                <input id="settingVlmEnabled" type="checkbox" />
+                <span>
+                  <strong>Activer l'analyse Vision (VLM)</strong> sur les pages visuelles, images Web et vidéos YouTube sans sous-titres.
+                </span>
+              </label>
+              <div class="inline-field mt-8">
+                <select id="settingVlmSelect"></select>
+                <input
+                  id="settingVlmManual"
+                  type="text"
+                  placeholder="Modèle VLM manuel (optionnel)"
+                />
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label for="settingYtInterval">Intervalle captures YouTube sans sous-titres (s)</label>
+                <input id="settingYtInterval" type="number" min="5" max="120" value="15" />
+              </div>
+
+              <div class="form-row">
+                <label for="settingRetentionDays">Rétention automatique (jours, 0 = illimité)</label>
+                <input id="settingRetentionDays" type="number" min="0" max="3650" value="90" />
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label for="settingExcludedDomains">Domaines exclus (un par ligne)</label>
+              <textarea
+                id="settingExcludedDomains"
+                rows="4"
+                placeholder="banque&#10;1password.com&#10;accounts.google.com"
+              ></textarea>
+              <small>La navigation privée et les pages système Chrome sont toujours ignorées.</small>
+            </div>
+
+            <div class="settings-actions">
+              <button id="saveSettingsBtn" class="btn btn-primary" type="submit">
+                Sauvegarder les paramètres
+              </button>
+              <button id="settingsReindexBtn" class="btn btn-outline" type="button">
+                Ré-indexer toute la base
+              </button>
+              <button id="manualPurgeBtn" class="btn btn-ghost" type="button">
+                Purger les expirés
+              </button>
+            </div>
+
+            <div id="settingsFeedback" class="settings-feedback hidden" role="status"></div>
+          </form>
+        </section>
+
+        <!-- Developer Info -->
+        <section class="settings-card card dev-card">
+          <div class="section-heading">
+            <h2>À propos du développeur</h2>
+            <p>Support, retours ou suggestions pour Flashback.</p>
+          </div>
+          <div class="dev-info-grid">
+            <div class="dev-info-item">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                <circle cx="12" cy="7" r="4" />
+              </svg>
+              <div>
+                <span class="dev-label">Développeur</span>
+                <strong>Ait kheddache</strong>
+              </div>
+            </div>
+            <a class="dev-info-item dev-link" href="mailto:Chemce512@gmail.com">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z" />
+                <polyline points="22,6 12,13 2,6" />
+              </svg>
+              <div>
+                <span class="dev-label">Email</span>
+                <strong>Chemce512@gmail.com</strong>
+              </div>
+            </a>
+            <a class="dev-info-item dev-link" href="https://wa.me/213557993068" target="_blank" rel="noopener noreferrer">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
+              </svg>
+              <div>
+                <span class="dev-label">WhatsApp</span>
+                <strong class="tabular-nums">+213 557 99 30 68</strong>
+              </div>
+            </a>
+          </div>
+        </section>
+
+        <!-- Danger Zone -->
+        <section class="settings-card card danger-zone">
+          <div class="danger-row">
+            <div>
+              <h3>Zone de réinitialisation</h3>
+              <p>Supprime définitivement toutes les captures, vignettes, textes extraits et vecteurs locaux.</p>
+            </div>
+            <button id="openResetModalBtn" class="btn btn-danger" type="button">
+              Tout effacer et repartir à zéro
+            </button>
+          </div>
+        </section>
+      </main>
+
+      <footer class="app-footer">
+        <div class="container app-footer-inner">
+          <span><strong>Flashback</strong> · Développé par <strong>Ait kheddache</strong></span>
+          <div class="app-footer-links">
+            <a href="mailto:Chemce512@gmail.com">Chemce512@gmail.com</a>
+            <span aria-hidden="true">·</span>
+            <a href="https://wa.me/213557993068" target="_blank" rel="noopener noreferrer">WhatsApp +213 557 99 30 68</a>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <!-- Capture Full Text Modal -->
+    <div id="detailModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-backdrop" id="modalBackdrop"></div>
+      <div class="modal-content card">
+        <div class="modal-header">
+          <div class="modal-title-wrap">
+            <h3 id="modalTitle">Détails de la capture</h3>
+            <a id="modalLink" href="#" target="_blank" rel="noopener noreferrer">Ouvrir le lien original</a>
+          </div>
+          <button id="closeModalBtn" class="icon-btn" type="button" aria-label="Fermer">&times;</button>
+        </div>
+        <div id="modalTags" class="modal-tags"></div>
+        <pre id="modalBody" class="modal-body"></pre>
+      </div>
+    </div>
+
+    <!-- Reset Confirmation Modal -->
+    <div id="resetModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="resetModalTitle">
+      <div class="modal-backdrop" id="resetModalBackdrop"></div>
+      <div class="modal-content modal-sm card">
+        <div class="modal-header">
+          <h3 id="resetModalTitle">Réinitialiser toute la mémoire ?</h3>
+          <button id="closeResetModalBtn" class="icon-btn" type="button" aria-label="Fermer">&times;</button>
+        </div>
+        <p class="reset-warn-text">
+          Cette action est <strong>irréversible</strong> : toutes vos captures Web, YouTube, PDF, miniatures et vecteurs seront effacés. Vos paramètres seront conservés.
+        </p>
+        <div class="modal-footer">
+          <button id="cancelResetBtn" class="btn btn-outline" type="button">Annuler</button>
+          <button id="confirmResetBtn" class="btn btn-danger" type="button">Oui, tout effacer</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Built-in AI Model Manager / First-Run Wizard Modal -->
+    <div id="modelManagerModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modelManagerTitle">
+      <div class="modal-backdrop" id="modelManagerBackdrop"></div>
+      <div class="modal-content modal-lg card">
+        <div class="modal-header">
+          <div class="modal-title-wrap">
+            <h3 id="modelManagerTitle">Modèles IA intégrés (sans LM Studio)</h3>
+            <p class="mm-subtitle">
+              Téléchargez plusieurs modèles au choix (Embeddings, Chat / RAG, Vision VLM) directement dans votre dossier Flashback.
+              <span id="mmEngineStatusText" class="mm-engine-pill">Moteur : —</span>
+              <button id="mmUpdateEngineBtn" class="btn btn-primary btn-xs hidden" type="button">
+                Mettre à jour (<span id="mmUpdateEngineVer"></span>)
+              </button>
+            </p>
+          </div>
+          <button id="closeModelManagerBtn" class="icon-btn" type="button" aria-label="Fermer">&times;</button>
+        </div>
+
+        <div id="mmEngineDownloadBanner" class="mm-engine-progress hidden">
+          <div class="progress-head">
+            <strong id="mmEngineDownloadLabel">Installation du moteur IA (llama-server)...</strong>
+            <span id="mmEngineDownloadPct" class="tabular-nums">0 %</span>
+          </div>
+          <div class="progress-track">
+            <div id="mmEngineDownloadFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="mm-toolbar">
+          <div class="chip-group" id="mmCategoryTabs">
+            <button type="button" class="chip active" data-cat="all">Tous</button>
+            <button type="button" class="chip" data-cat="embedding">Embeddings</button>
+            <button type="button" class="chip" data-cat="omni">2-en-1 (Chat + VLM)</button>
+            <button type="button" class="chip" data-cat="chat">Chat / RAG</button>
+            <button type="button" class="chip" data-cat="vlm">Vision (VLM)</button>
+          </div>
+          <div class="mm-toolbar-actions">
+            <button id="mmSelectRecommendedBtn" class="btn btn-outline btn-xs" type="button">
+              Pack Recommandé
+            </button>
+            <button id="mmClearSelectionBtn" class="btn btn-ghost btn-xs" type="button">
+              Tout décocher
+            </button>
+          </div>
+        </div>
+
+        <div id="mmModelsGrid" class="mm-models-grid"></div>
+
+        <div class="modal-footer mm-footer">
+          <span id="mmSelectionSummary" class="muted-small tabular-nums">0 modèle sélectionné</span>
+          <div class="mm-footer-btns">
+            <button id="mmCloseFooterBtn" class="btn btn-outline btn-sm" type="button">Fermer / Utiliser LM Studio</button>
+            <button id="mmDownloadSelectedBtn" class="btn btn-primary btn-sm" type="button" disabled>
+              Télécharger &amp; activer la sélection
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <script src="timeline.js?v=4"></script>
+  </body>
+</html>
