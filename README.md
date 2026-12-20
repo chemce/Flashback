@@ -1,4 +1,5 @@
-<img width="2688" height="1512" alt="Gemini_Generated_Image_69d57cee0c7dbd51" src="https://github.com/user-attachments/assets/402e8c13-469b-4eaa-9dd7-dd2223bab920" />
+<img width="1000" height="563" alt="logo-1000" src="https://github.com/user-attachments/assets/fb4e46da-79ff-4bd2-822f-57ba302bd187" />
+
 # Flashback v0.4 — Your Local, Intelligent Memory for Chrome
 
 **Version:** `0.4`
