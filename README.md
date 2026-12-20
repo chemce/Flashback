@@ -1,100 +1,103 @@
-# Flashback — Votre mémoire locale et intelligente pour Chrome
+# Flashback v0.4 — Your Local, Intelligent Memory for Chrome
 
-**Flashback** est une alternative 100 % locale, légère et respectueuse de la vie privée à Windows Recall, dédiée exclusivement à **Google Chrome** (et navigateurs Chromium compatibles).  
-Vos pages web, documents PDF, vidéos YouTube et vidéos sociales (Facebook, Instagram, TikTok) sont indexés localement sur votre disque Windows (SQLite + miniatures JPEG + textes extraits) et interrogés par recherche hybride (sémantique + mots-clés) ou RAG multi-tours grâce au **moteur IA intégré** (sans aucun autre logiciel requis) ou à **LM Studio** en option.
+**Version:** `0.4`
 
----
-
-## Fonctionnalités principales
-
-- **Capture intelligente** : déclenchement après chargement complet + 3 secondes de présence active (ignore la navigation privée, les pages système et les domaines exclus).
-- **Menu contextuel (clic droit)** : *Mémoriser cette page / la sélection / cette image* instantanément.
-- **Raccourci global** : `Alt+Shift+F` pour ouvrir Flashback depuis n'importe quel onglet.
-- **Vidéos & Réseaux sociaux** : extraction des sous-titres YouTube (blocs de 45 s horodatés) ou captures périodiques en fallback, et détection dédiée des vidéos Facebook, Instagram, TikTok, Vimeo et Twitch.
-- **Indexation PDF** : extraction automatique du texte des documents PDF ouverts dans Chrome (`pypdf`).
-- **Analyse Vision (VLM)** : description visuelle optionnelle des images et vidéos courtes via LM Studio, ainsi qu'un bouton d'analyse VLM sur chaque carte.
-- **Recherche hybride & Timebar** : filtre par domaine (`site:domaine.com`), par type (`Web`, `Vidéo`, `YouTube`, `PDF`), par thèmes/tags automatiques et par plage de dates avec histogramme interactif sur 30 jours.
-- **Moteur IA intégré & multi-modèles (sans LM Studio)** : mode **Automatique** par défaut, assistant au 1er lancement (pré-sélectionnant **BGE-M3 Multilingue** et **LFM3 VL 2B**), téléchargement avec **Pause / Reprendre / Annuler**, et exécution locale via `llama-server` (ou LM Studio en option).
-- **Assistant IA (RAG multi-tours)** : réponses synthétiques en streaming avec étapes en temps réel et questions de suivi.
-- **Export & Tableau de bord** : export filtré en Markdown (`.md`) ou JSON (`.json`), statistiques d'espace disque et icône Windows System Tray avec option *Lancer avec Windows*.
+**Flashback** is a 100% local, lightweight, privacy-first alternative to Windows Recall built exclusively for **Google Chrome** (and Chromium-based browsers).  
+Your web pages, PDF documents, YouTube videos, and social videos (Facebook, Instagram, TikTok) are indexed locally on your Windows disk (SQLite + compressed JPEG thumbnails + extracted text) and queried with hybrid search (semantic + keyword) or multi-turn RAG using the **built-in AI engine** (no third-party software required) or **LM Studio** as an option.
 
 ---
 
-## Architecture du projet
+## Key Features
+
+- **Smart Capture**: triggers after full page load + 3 seconds of active tab dwell (ignores Incognito windows, browser system pages, and excluded domains).
+- **Context Menu (Right-Click)**: *Remember this page / selection / image* on demand.
+- **Global Shortcut**: `Alt+Shift+F` to open Flashback from any tab.
+- **Videos & Social Media**: extracts YouTube transcripts (45-second timestamped chunks) or falls back to periodic video frame capture, plus dedicated detection for Facebook, Instagram, TikTok, Vimeo, and Twitch videos.
+- **PDF Indexing**: automatic text extraction from PDF documents opened in Chrome (`pypdf`).
+- **Vision Analysis (VLM)**: optional visual descriptions for web images and short videos, plus a per-card VLM re-analyze button.
+- **Hybrid Search, Reranking & Timebar**: structure-aware chunking with per-chunk metadata, recency boost, near-duplicate deduplication, passage reranking before RAG generation, domain filter (`site:domain.com`), type filters (`Web`, `Video`, `YouTube`, `PDF`), automatic tags, and an interactive 30-day histogram timebar.
+- **Built-in Multi-Model AI Engine (No LM Studio Required)**: **Automatic** mode by default, first-run setup assistant (pre-selecting **BGE-M3 Multilingual** and **LFM3 VL 2B**), downloads with **Pause / Resume / Cancel**, one-click `llama-server` engine updates when a new release is available, and full CPU fallback when no dedicated GPU is present.
+- **AI Assistant (Multi-Turn RAG)**: streaming answers with live pipeline stages and follow-up questions.
+- **Export, Dashboard & System Tray**: filtered Markdown (`.md`) or JSON (`.json`) export, disk usage stats, and a Windows System Tray icon showing models currently loaded in memory with a *Launch with Windows* toggle.
+
+---
+
+## Project Architecture
 
 ```text
 Flashback/
 ├── backend/
-│   ├── main.py              # API FastAPI (http://127.0.0.1:8765)
-│   ├── database.py          # Stockage SQLite + similarité cosinus NumPy + FTS5
-│   ├── lmstudio_client.py   # Client /v1/models, /v1/embeddings et /v1/chat/completions (+ VLM)
-│   ├── youtube_handler.py   # Extraction sous-titres YouTube (45s chunks horodatés)
-│   ├── local_engine.py      # Moteur IA intégré llama-server & catalogue multi-modèles GGUF
-│   ├── tray_app.py          # Icône barre des tâches Windows (Start/Stop/Logs/Startup)
-│   ├── pyproject.toml       # Dépendances Python compatibles uv
-│   ├── start_tray.bat       # Lanceur silencieux avec icône barre des tâches (recommandé)
-│   └── start_server.bat     # Lanceur console classique
+│   ├── main.py              # FastAPI server (http://127.0.0.1:8765)
+│   ├── database.py          # SQLite storage + NumPy cosine similarity + FTS5 + RAG reranker
+│   ├── lmstudio_client.py   # /v1/models, /v1/embeddings, /v1/chat/completions (+ VLM) client
+│   ├── youtube_handler.py   # YouTube transcript extractor (45s timestamped chunks)
+│   ├── local_engine.py      # Built-in llama-server engine manager & multi-model GGUF catalog
+│   ├── tray_app.py          # Windows system tray icon (Start/Stop/Models in RAM/Logs/Startup)
+│   ├── pyproject.toml       # Python dependencies managed with uv
+│   ├── start_tray.bat       # Silent launcher with system tray icon (recommended)
+│   ├── start_background.bat # Background server launcher
+│   ├── stop_server.bat      # Stop background server helper
+│   └── start_server.bat     # Classic console launcher
 ├── extension/
-│   ├── manifest.json        # Extension Chrome Manifest V3
-│   ├── background.js        # Service worker (capture 3s, menu contextuel, raccourci, YouTube)
-│   ├── content.js           # Extraction DOM nettoyée, PDF & détection vidéo
-│   ├── timeline.html        # Interface Frise, Timebar, Recherche, RAG et Paramètres
-│   ├── timeline.js          # Logique de l'interface
-│   ├── styles.css           # Thème clair moderne avec accents bleus (100 % hors ligne)
-│   └── icons/               # Icônes de l'extension
+│   ├── manifest.json        # Chrome Extension Manifest V3
+│   ├── background.js        # Service worker (3s capture, context menu, shortcut, YouTube)
+│   ├── content.js           # Cleaned structure-aware DOM extraction, PDF & video detection
+│   ├── timeline.html        # Main UI (Timeline, Timebar, Search, RAG, Model Manager, Settings)
+│   ├── timeline.js          # UI logic
+│   ├── styles.css           # Clean light theme with blue accents (100% offline)
+│   └── icons/               # Extension icons
 └── README.md
 ```
 
-### Dossier de données unique (`STORAGE_DIR`)
+### Single Data Directory (`STORAGE_DIR`)
 
-Par défaut, toutes vos données personnelles sont enregistrées dans `D:\Flashback\` (ou `%USERPROFILE%\Flashback` si le lecteur `D:` n'existe pas), modifiable à tout moment dans `config.json` ou dans **Paramètres & Stats** :
+By default, all personal data is stored in `D:\Flashback\` (or `%USERPROFILE%\Flashback` if drive `D:` does not exist), configurable anytime in `config.json` or **Settings & Stats**:
 
 ```text
 <STORAGE_DIR>/
-├── flashback.db   # Base SQLite (métadonnées, chunks, vecteurs float32)
-├── images/        # Miniatures JPEG compressées (largeur max 640px)
-├── text/          # Textes bruts (.txt) extraits des pages et transcriptions
-├── models/        # Modèles GGUF téléchargés localement (Embeddings, Chat, VLM)
-├── engine/        # Binaire llama-server intégré (téléchargé automatiquement si utilisé)
-└── config.json    # Configuration persistante
+├── flashback.db   # SQLite database (metadata, chunks, float32 embedding vectors)
+├── images/        # Compressed JPEG thumbnails (max width 640px)
+├── text/          # Extracted plain text (.txt) from pages and transcripts
+├── models/        # Locally downloaded GGUF models (Embeddings, Chat, VLM)
+├── engine/        # Built-in llama-server binary (auto-downloaded on first use)
+└── config.json    # Persistent configuration
 ```
 
 ---
 
-## Installation sur un nouveau PC Windows (étape par étape)
+## Installation on a Fresh Windows PC (Step by Step)
 
-### 1. Installer les prérequis
+### 1. Install Prerequisites
 
-1. **Google Chrome** (ou un navigateur Chromium comme Brave / Edge).
-2. **`uv` (gestionnaire Python)** — il télécharge et gère Python ainsi que toutes les dépendances automatiquement :
-   Ouvrez **PowerShell** et exécutez :
+1. **Google Chrome** (or a Chromium browser such as Brave / Edge).
+2. **`uv` (Python package manager)** — automatically installs and manages Python and all dependencies:  
+   Open **PowerShell** and run:
    ```powershell
    powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
    ```
-   *(Fermez puis rouvrez PowerShell après l'installation pour que `uv` soit reconnu.)*
-3. **Modèles IA** *(aucun logiciel tiers obligatoire)* :
-   - **Mode intégré (recommandé, sans LM Studio)** : rien à installer au préalable ! Au premier lancement de Flashback, un assistant vous propose de télécharger vos modèles (**Embeddings**, **Chat / RAG**, **Vision VLM**) en un clic avec progression en direct.
-   - **Alternative optionnelle (LM Studio)** : si vous préférez utiliser [LM Studio](https://lmstudio.ai/), chargez vos modèles sur le port `1234` et Flashback les détectera automatiquement.
+3. **AI Models** *(no third-party software required)*:
+   - **Built-in Mode (recommended, no LM Studio needed)**: nothing to pre-install! On first launch, Flashback opens the model manager with **BGE-M3 Multilingual** and **LFM3 VL 2B** pre-selected for one-click download with live progress.
+   - **Optional Alternative (LM Studio)**: if you prefer [LM Studio](https://lmstudio.ai/), load your models on port `1234` and Flashback will detect them automatically.
 
-### 2. Décompresser et lancer le backend
+### 2. Download and Start the Backend
 
-1. Clonez ce dépôt (`git clone https://github.com/chemce/Flashback.git`) ou téléchargez/décompressez l'archive dans un dossier de votre choix (ex. `C:\Apps\Flashback` ou `Desktop\Flashback`).
-2. Double-cliquez sur **`backend\start_tray.bat`** (recommandé, sans fenêtre terminal visible) ou sur **`backend\start_server.bat`**.
-   - Au premier lancement, `uv` installe automatiquement Python et les dépendances dans `backend\.venv`.
-   - Une fois prêt, l'icône **Flashback** apparaît dans la barre des tâches Windows (en bas à droite, près de l'horloge).
-   - Double-cliquez sur l'icône pour ouvrir Flashback, ou faites un clic droit pour activer **Lancer avec Windows**, redémarrer ou arrêter le serveur.
+1. Clone this repository (`git clone https://github.com/chemce/Flashback.git`) or unzip the release archive into a folder of your choice (e.g., `C:\Apps\Flashback` or `Desktop\Flashback`).
+2. Double-click **`backend\start_tray.bat`** (recommended, runs silently in the system tray) or **`backend\start_server.bat`**.
+   - On first launch, `uv` automatically installs Python and dependencies into `backend\.venv`.
+   - Once ready, the **Flashback** icon appears in the Windows system tray (bottom-right, near the clock).
+   - Double-click the icon to open Flashback, or right-click to enable **Lancer avec Windows** (Launch with Windows), inspect models loaded in memory, restart, or stop the server.
 
-### 3. Charger l'extension dans Google Chrome
+### 3. Load the Extension in Google Chrome
 
-1. Ouvrez `chrome://extensions/` dans Chrome.
-2. Activez le **Mode développeur** (en haut à droite).
-3. Cliquez sur **Charger l'extension non empaquetée**.
-4. Sélectionnez le dossier **`Flashback\extension\`**.
-5. Cliquez sur l'icône **Flashback** (ou appuyez sur **`Alt+Shift+F`**) pour ouvrir l'interface.
+1. Open `chrome://extensions/` in Chrome.
+2. Enable **Developer mode** (top right).
+3. Click **Load unpacked**.
+4. Select the **`Flashback\extension\`** folder.
+5. Click the **Flashback** toolbar icon (or press **`Alt+Shift+F`**) to open the interface.
 
 ---
 
-## Tests (développeurs)
+## Tests (Developers)
 
 ```powershell
 cd backend
@@ -104,8 +107,8 @@ uv run pytest -v
 
 ---
 
-## Développeur & Contact
+## Developer & Contact
 
-- **Développeur** : Ait kheddache
-- **Email** : [Chemce512@gmail.com](mailto:Chemce512@gmail.com)
-- **WhatsApp** : [+213 557 99 30 68](https://wa.me/213557993068)
+- **Developer**: Ait kheddache
+- **Email**: [Chemce512@gmail.com](mailto:Chemce512@gmail.com)
+- **WhatsApp**: [+213 557 99 30 68](https://wa.me/213557993068)
