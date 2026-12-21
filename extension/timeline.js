@@ -142,6 +142,7 @@
     settingChatSelect: $("settingChatSelect"),
     settingChatManual: $("settingChatManual"),
     settingFastAiMode: $("settingFastAiMode"),
+    settingAiStructuringEnabled: $("settingAiStructuringEnabled"),
     settingVlmEnabled: $("settingVlmEnabled"),
     settingVlmSelect: $("settingVlmSelect"),
     settingVlmManual: $("settingVlmManual"),
@@ -1813,6 +1814,9 @@
       el.settingEmbedManual.value = cfg.embedding_model || "";
       el.settingChatManual.value = cfg.chat_model || "";
       el.settingFastAiMode.checked = cfg.fast_ai_mode !== false;
+      if (el.settingAiStructuringEnabled) {
+        el.settingAiStructuringEnabled.checked = Boolean(cfg.ai_structuring_enabled);
+      }
       el.settingVlmEnabled.checked = Boolean(cfg.vlm_enabled);
       el.settingVlmManual.value = cfg.vlm_model || "";
       el.settingYtInterval.value = cfg.youtube_interval_seconds || 15;
@@ -2020,6 +2024,31 @@
       el.settingVlmManual.value = el.settingVlmSelect.value;
     });
 
+    el.settingAiStructuringEnabled?.addEventListener("change", async () => {
+      const enabled = el.settingAiStructuringEnabled.checked;
+      if (enabled) {
+        const ok = window.confirm(
+          "Activer la structuration IA du texte capturé ?\n\n" +
+            "⚠️ Attention : cette option lance une analyse IA à chaque capture et va ralentir votre PC si vous n'avez pas une très bonne configuration."
+        );
+        if (!ok) {
+          el.settingAiStructuringEnabled.checked = false;
+          return;
+        }
+      }
+      try {
+        await apiFetch("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ai_structuring_enabled: enabled }),
+        });
+        showToast(enabled ? "Structuration IA activée." : "Structuration IA désactivée.");
+      } catch (err) {
+        el.settingAiStructuringEnabled.checked = !enabled;
+        showToast(`Erreur : ${err.message}`);
+      }
+    });
+
     el.refreshModelsBtn.addEventListener("click", refreshLmStudioModels);
 
     el.settingsForm.addEventListener("submit", async (e) => {
@@ -2047,6 +2076,9 @@
             vlm_enabled: el.settingVlmEnabled.checked,
             vlm_model: el.settingVlmManual.value.trim(),
             fast_ai_mode: el.settingFastAiMode.checked,
+            ai_structuring_enabled: el.settingAiStructuringEnabled
+              ? el.settingAiStructuringEnabled.checked
+              : false,
             youtube_interval_seconds: Number(el.settingYtInterval.value || 15),
             retention_days: Number(el.settingRetentionDays.value || 0),
             excluded_domains: excluded,

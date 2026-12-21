@@ -13,7 +13,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -24,6 +24,7 @@ from database import (
     FlashbackDB,
     build_chunk_embed_text,
     chunk_text,
+    clean_noise_text,
     compute_content_hash,
     extract_domain,
     extract_rag_search_query,
@@ -49,6 +50,7 @@ from lmstudio_client import (
     pick_chat_model,
     pick_vlm_model,
     stream_chat_completion,
+    structure_page_text_llm,
 )
 from local_engine import LocalEngineError, LocalEngineManager, MODEL_BY_ID
 from youtube_handler import fetch_and_chunk_transcript
@@ -192,6 +194,7 @@ class SettingsUpdateRequest(BaseModel):
     vlm_enabled: bool | None = None
     vlm_model: str | None = None
     fast_ai_mode: bool | None = None
+    ai_structuring_enabled: bool | None = None
     excluded_domains: list[str] | None = None
     youtube_interval_seconds: int | None = Field(default=None, ge=3, le=300)
     retention_days: int | None = Field(default=None, ge=0, le=3650)
@@ -423,6 +426,7 @@ async def health() -> dict[str, Any]:
             "vlm_enabled": state.config.vlm_enabled,
             "vlm_model": state.config.vlm_model,
             "fast_ai_mode": state.config.fast_ai_mode,
+            "ai_structuring_enabled": state.config.ai_structuring_enabled,
             "youtube_interval_seconds": state.config.youtube_interval_seconds,
             "retention_days": state.config.retention_days,
             "capture_paused": state.config.capture_paused,
@@ -719,7 +723,7 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
         or payload.is_video_page
         or is_video_url(payload.url)
     )
-    clean_text = (payload.text or "").strip()
+    clean_text = clean_noise_text((payload.text or "").strip())
     effective_title = payload.title.strip()
     effective_source_type = (
         "pdf" if is_pdf_target else ("video" if is_video_target else "web")
@@ -732,7 +736,7 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
         pdf_res = await _extract_pdf_text_from_url(payload.url)
         if pdf_res:
             pdf_title, pdf_text = pdf_res
-            clean_text = pdf_text
+            clean_text = clean_noise_text(pdf_text)
             if pdf_title and (not effective_title or effective_title.lower().endswith(".pdf")):
                 effective_title = pdf_title
 
@@ -811,6 +815,23 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
                     if clean_text
                     else f"[Description visuelle] {vlm_desc}"
                 )
+
+    if state.config.ai_structuring_enabled and len(clean_text) >= 60:
+        try:
+            chat_url, chat_model, _ = await _resolve_chat_endpoint(state)
+        except LocalEngineError:
+            chat_url, chat_model = "", ""
+        if chat_url and chat_model:
+            structured = await structure_page_text_llm(
+                chat_url,
+                chat_model,
+                effective_title or payload.url,
+                payload.url,
+                clean_text,
+                fast_mode=state.config.fast_ai_mode,
+            )
+            if structured:
+                clean_text = f"[Synthèse structurée]\n{structured}\n\n{clean_text}"
 
     raw_chunks = chunk_text(clean_text) if clean_text else [effective_title or payload.url]
     if not raw_chunks:
@@ -1751,6 +1772,8 @@ async def update_settings(payload: SettingsUpdateRequest) -> dict[str, Any]:
         cfg.vlm_model = payload.vlm_model.strip()
     if payload.fast_ai_mode is not None:
         cfg.fast_ai_mode = payload.fast_ai_mode
+    if payload.ai_structuring_enabled is not None:
+        cfg.ai_structuring_enabled = payload.ai_structuring_enabled
     if payload.excluded_domains is not None:
         cfg.excluded_domains = payload.excluded_domains
     if payload.youtube_interval_seconds is not None:
@@ -1826,6 +1849,130 @@ async def serve_image(filename: str) -> FileResponse:
     if not file_path.is_file():
         raise HTTPException(status_code=404, detail="Image introuvable.")
     return FileResponse(file_path, media_type="image/jpeg")
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-Compatible Relay (/v1/*) for Sharing Loaded Models (e.g. Orbit AI)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/v1/models")
+async def openai_list_models() -> dict[str, Any]:
+    """Expose loaded/available local models in OpenAI format (generation models listed first)."""
+    state = get_state()
+    ai_info = await _effective_ai_info(state)
+    ordered_ids: list[str] = []
+
+    if ai_info["active_backend"] == "builtin":
+        gen_first = [
+            *state.engine.list_installed_ids("chat"),
+            *state.engine.list_installed_ids("vlm"),
+        ]
+        embed_next = state.engine.list_installed_ids("embedding")
+        ordered_ids = list(dict.fromkeys([*gen_first, *embed_next]))
+    else:
+        raw_lms = list(ai_info.get("lmstudio_models") or [])
+        gen_lms = [m for m in raw_lms if "embed" not in m.lower() and "bge-" not in m.lower()]
+        emb_lms = [m for m in raw_lms if m not in gen_lms]
+        ordered_ids = list(dict.fromkeys([*gen_lms, *emb_lms]))
+
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": mid,
+                "object": "model",
+                "created": 0,
+                "owned_by": "flashback",
+            }
+            for mid in ordered_ids
+        ],
+    }
+
+
+@app.post("/v1/chat/completions")
+async def openai_chat_completions(request: Request) -> Response:
+    """Relay OpenAI-compatible chat requests to the active Flashback/LM Studio model in VRAM."""
+    state = get_state()
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="JSON invalide.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Corps JSON objet requis.")
+
+    try:
+        target_url, resolved_model, _ = await _resolve_chat_endpoint(state)
+    except LocalEngineError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    if not target_url or not resolved_model:
+        raise HTTPException(
+            status_code=503,
+            detail="Aucun modèle Chat/VLM actif dans Flashback ou LM Studio.",
+        )
+
+    forward_payload = dict(payload)
+    req_model = str(forward_payload.get("model") or "").strip()
+    if not req_model or req_model.lower() == "auto" or req_model in MODEL_BY_ID:
+        forward_payload["model"] = resolved_model
+
+    upstream_url = f"{target_url.rstrip('/')}/v1/chat/completions"
+
+    if forward_payload.get("stream"):
+        async def _relay_stream():
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                async with client.stream("POST", upstream_url, json=forward_payload) as resp:
+                    if resp.status_code >= 400:
+                        err_body = await resp.aread()
+                        yield err_body
+                        return
+                    async for chunk in resp.aiter_bytes():
+                        yield chunk
+
+        return StreamingResponse(
+            _relay_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        resp = await client.post(upstream_url, json=forward_payload)
+    return Response(
+        content=resp.content,
+        status_code=resp.status_code,
+        media_type=resp.headers.get("content-type", "application/json"),
+    )
+
+
+@app.post("/v1/embeddings")
+async def openai_embeddings(request: Request) -> Response:
+    """Relay OpenAI-compatible embeddings requests to the active Flashback/LM Studio engine."""
+    state = get_state()
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="JSON invalide.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Corps JSON objet requis.")
+
+    try:
+        target_url, resolved_model = await _resolve_embed_endpoint(state)
+    except LMStudioError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    forward_payload = dict(payload)
+    if not str(forward_payload.get("model") or "").strip():
+        forward_payload["model"] = resolved_model
+
+    upstream_url = f"{target_url.rstrip('/')}/v1/embeddings"
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post(upstream_url, json=forward_payload)
+    return Response(
+        content=resp.content,
+        status_code=resp.status_code,
+        media_type=resp.headers.get("content-type", "application/json"),
+    )
 
 
 # ---------------------------------------------------------------------------

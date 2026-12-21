@@ -79,6 +79,7 @@ class FlashbackConfig(BaseModel):
     vlm_enabled: bool = False
     vlm_model: str = ""
     fast_ai_mode: bool = True
+    ai_structuring_enabled: bool = False
     excluded_domains: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_DOMAINS))
     youtube_interval_seconds: int = Field(default=15, ge=3, le=300)
     retention_days: int = Field(default=90, ge=0, le=3650)
@@ -278,6 +279,85 @@ def build_chunk_embed_text(
     if header and body:
         return f"[{header}]\n{body}"
     return body or header
+
+
+_UI_NOISE_LINES = frozenset(
+    {
+        "suivi", "suivi(e)", "suivre", "s'abonner", "abonne", "abonné", "abonnement", "rejoindre",
+        "en voir plus", "voir plus", "voir moins", "masquer la traduction", "voir la traduction",
+        "voir l’original", "voir l'original", "notez cette traduction",
+        "audio d'origine", "son original", "j'aime", "aime", "commenter", "partager",
+        "envoyer", "enregistrer", "repondre", "répondre", "plus", "options", "plus pertinent",
+        "en ligne", "indicateur de statut en ligne", "active now", "actif maintenant",
+        "cette publication vous intéresse-t-elle ?", "elle m’intéresse", "elle m'intéresse",
+        "elle ne m’intéresse pas", "elle ne m'intéresse pas",
+        "créer une publication", "créer une story", "stories", "publications du fil", "reels",
+        "invitations", "voir tout", "confirmer", "supprimer", "anniversaire", "anniversaires",
+        "amis", "ami(e)s", "souvenirs", "enregistrements", "groupes", "marketplace", "fils", "meta ai",
+        "follow", "following", "subscribe", "subscribed", "join", "see more", "show more", "show less",
+        "see translation", "hide translation", "see original", "rate this translation",
+        "original audio", "like", "comment", "share", "send", "save", "reply", "more",
+        "sponsored", "sponsorise", "sponsorisé", "publicite", "publicité", "suggestions",
+    }
+)
+
+
+def clean_noise_text(raw_text: str) -> str:
+    """Remove social UI counters and boilerplate labels immediately without AI."""
+    if not raw_text:
+        return ""
+    cleaned_lines: list[str] = []
+    prev_low = ""
+    for raw_line in str(raw_text).splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        line = re.sub(
+            r"(?:Compte vérifié\s*)?Les comptes avec un badge Vérifié[^.\n]*\.(?:\s*Il peut s[’']agir[^.\n]*\.)?",
+            "",
+            line,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not line:
+            continue
+        without_heading = re.sub(r"^#{1,4}\s+", "", line).strip()
+        if not without_heading:
+            continue
+        if re.fullmatch(r"[+]?\d+(?:[.,]\d+)?\s*[kKmMbB]?", without_heading):
+            continue
+        if re.fullmatch(r"\d+\s*(j|h|m|min|s|sem|d|hr|hrs|w|mo|y)", without_heading, flags=re.IGNORECASE):
+            continue
+        low = without_heading.lower()
+        if low in _UI_NOISE_LINES:
+            continue
+        if re.fullmatch(r"voir \d+ réponses?|view \d+ repl(?:y|ies)", low):
+            continue
+        if (
+            low.startswith("commenter en tant que ")
+            or low.startswith("quoi de neuf,")
+            or low.startswith("c'est l'anniversaire de ")
+            or low.startswith("c’est l’anniversaire de ")
+        ):
+            continue
+        if low in (
+            "suggestions partagé avec : public",
+            "partagé avec : public",
+            "partagé avec : groupe public",
+        ):
+            continue
+        if low.endswith("· audio d'origine") or low.endswith("· original audio"):
+            author_only = re.sub(
+                r"\s*[·•-]\s*(audio d'origine|original audio)\s*$", "", without_heading, flags=re.IGNORECASE
+            ).strip()
+            if author_only and author_only.lower() != prev_low:
+                prev_low = author_only.lower()
+                cleaned_lines.append(author_only)
+            continue
+        if low == prev_low:
+            continue
+        prev_low = low
+        cleaned_lines.append(line)
+    return "\n\n".join(cleaned_lines).strip()
 
 
 _STOPWORDS = frozenset(

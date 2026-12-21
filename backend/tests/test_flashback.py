@@ -1776,4 +1776,150 @@ def test_engine_update_check_and_install(client, tmp_path: Path):
         assert mock_ens.called
 
 
+def test_noise_cleaning_and_optional_ai_structuring(client):
+    test_client, _storage = client
+
+    # 1. Default setting is disabled
+    s0 = test_client.get("/api/settings").json()["settings"]
+    assert s0["ai_structuring_enabled"] is False
+
+    # 2. Instant noise cleaning removes numeric counters and social UI boilerplate
+    raw_social = (
+        "### Créer une publication\n\n### Stories\n\n### Publications du Fil\n\n### Reels\n\n"
+        "345\n\n## lokopic\n\nSuivi(e)\n\nlokopic · Audio d'origine\n\n"
+        "Indicateur de statut En ligne\n\nEn ligne\n\n"
+        "Cette publication vous intéresse-t-elle ?\n\nElle m’intéresse\n\n"
+        "Suggestions Partagé avec : Public\n\n+5\n\n1 j\n\nVoir 2 réponses\n\n"
+        "Commenter en tant que Ait Kheddache\n\n"
+        "#### Play and Enjoy DZ Les comptes avec un badge Vérifié ont été authentifiés.\n\n"
+        "كيف تجعل الذكاء الاصطناعي يتحكم في المتصفح تلقائياً؟\n\n"
+        "En voir plus\n\n123\n\n4\n\n9\n\n23\n\n1"
+    )
+    with patch("main.get_embeddings", side_effect=LMStudioError("offline")):
+        cap_resp = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://www.facebook.com/reel/1151510117360660",
+                "title": "Facebook",
+                "text": raw_social,
+                "is_video_page": True,
+            },
+        )
+    assert cap_resp.status_code == 200
+    det = test_client.get(f"/api/captures/{cap_resp.json()['capture_id']}").json()
+    stored_txt = det["full_text"]
+    assert "## lokopic" in stored_txt
+    assert "#### Play and Enjoy DZ" in stored_txt
+    assert "كيف تجعل الذكاء الاصطناعي" in stored_txt
+    assert "Créer une publication" not in stored_txt
+    assert "### Stories" not in stored_txt
+    assert "Publications du Fil" not in stored_txt
+    assert "### Reels" not in stored_txt
+    assert "Suivi(e)" not in stored_txt
+    assert "En voir plus" not in stored_txt
+    assert "Indicateur de statut" not in stored_txt
+    assert "Cette publication vous intéresse-t-elle" not in stored_txt
+    assert "Suggestions Partagé avec" not in stored_txt
+    assert "badge Vérifié" not in stored_txt
+    assert "Commenter en tant que" not in stored_txt
+    assert "\n345\n" not in f"\n{stored_txt}\n"
+    assert "[Synthèse structurée]" not in stored_txt
+
+    # 3. Enabling ai_structuring_enabled runs optional LLM structuring on capture
+    upd = test_client.post("/api/settings", json={"ai_structuring_enabled": True})
+    assert upd.status_code == 200
+    assert upd.json()["settings"]["ai_structuring_enabled"] is True
+
+    with (
+        patch("main.list_models", return_value={"connected": True, "models": ["qwen3-8b"], "error": None}),
+        patch("main.get_embeddings", side_effect=LMStudioError("offline")),
+        patch(
+            "main.structure_page_text_llm",
+            new=AsyncMock(return_value="• Sujet / Titre : Automatisation navigateur par IA\n• Description : Tutoriel vidéo."),
+        ),
+    ):
+        cap2 = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://www.facebook.com/reel/9988776655",
+                "title": "Facebook",
+                "text": "Tutoriel complet sur l'automatisation du navigateur avec l'intelligence artificielle locale.",
+                "is_video_page": True,
+            },
+        )
+    assert cap2.status_code == 200
+    det2 = test_client.get(f"/api/captures/{cap2.json()['capture_id']}").json()
+    assert "[Synthèse structurée]" in det2["full_text"]
+    assert "Automatisation navigateur par IA" in det2["full_text"]
+
+
+def test_openai_v1_relay_for_external_extensions(client, tmp_path: Path):
+    test_client, _storage = client
+    import local_engine
+    import zipfile
+
+    state = main.get_state()
+    sample_zip = tmp_path / "llama_v1.zip"
+    with zipfile.ZipFile(sample_zip, "w") as zf:
+        zf.writestr("llama-server.exe", b"MZ" + b"\x00" * 1024)
+    state.engine._extract_engine_zip(sample_zip)
+
+    # Install bge-m3 (embedding) + LFM3-VL-2B (vlm/chat fallback)
+    for mid in ("bge-m3", "LFM3-VL-2B"):
+        spec = local_engine.MODEL_BY_ID[mid]
+        mf = state.engine.model_file_path(spec)
+        mf.parent.mkdir(parents=True, exist_ok=True)
+        mf.write_bytes(b"GGUF" + b"\x00" * (1024 * 1024 + 16))
+        mm = state.engine.mmproj_file_path(spec)
+        if mm is not None:
+            mm.write_bytes(b"MMPROJ" + b"\x00" * (1024 * 1024 + 16))
+
+    # 1. /v1/models lists generation model first so external "Auto" picks LFM3-VL-2B (not bge-m3)
+    with patch("main.list_models", return_value={"connected": False, "models": [], "error": "offline"}):
+        m_resp = test_client.get("/v1/models")
+        assert m_resp.status_code == 200
+        ids = [m["id"] for m in m_resp.json()["data"]]
+        assert ids[0] == "LFM3-VL-2B"
+        assert "bge-m3" in ids
+
+    # 2. /v1/chat/completions relays to built-in gen port and shares the single loaded model
+    seen_req = {}
+
+    class FakeResp:
+        status_code = 200
+        content = b'{"choices":[{"message":{"role":"assistant","content":"Resume OK"}}]}'
+        headers = {"content-type": "application/json"}
+
+    class FakeClient:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def post(self, url, json=None):
+            seen_req["url"] = url
+            seen_req["json"] = json
+            return FakeResp()
+
+    with (
+        patch("main.list_models", return_value={"connected": False, "models": [], "error": "offline"}),
+        patch.object(state.engine, "ensure_model_running", new=AsyncMock(return_value="http://127.0.0.1:8767")),
+        patch("main.httpx.AsyncClient", FakeClient),
+    ):
+        c_resp = test_client.post(
+            "/v1/chat/completions",
+            json={"model": "auto", "messages": [{"role": "user", "content": "Résume"}]},
+        )
+        assert c_resp.status_code == 200
+        assert c_resp.json()["choices"][0]["message"]["content"] == "Resume OK"
+        assert seen_req["url"] == "http://127.0.0.1:8767/v1/chat/completions"
+        assert seen_req["json"]["model"] == "LFM3-VL-2B"
+
+
+
+
 

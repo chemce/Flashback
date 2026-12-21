@@ -566,3 +566,40 @@ async def expand_query_multilingual(
         _EXPANSION_CACHE.popitem(last=False)
 
     return list(deduped)
+
+
+async def structure_page_text_llm(
+    base_url: str,
+    model: str,
+    title: str,
+    url: str,
+    text: str,
+    *,
+    fast_mode: bool = True,
+) -> str | None:
+    """Optionally structure captured page text into title, description, and context using local LLM."""
+    excerpt = (text or "").strip()[:3500]
+    if not base_url or not model or len(excerpt) < 60:
+        return None
+    prompt = (
+        f"Page : {title or url}\nURL : {url}\n\n"
+        f"Texte extrait :\n{excerpt}\n\n"
+        "Extrais uniquement l'essentiel en français (sans inventer d'information), au format strict :\n"
+        "• Sujet / Titre : <1 phrase courte>\n"
+        "• Description : <1 à 2 phrases résumant le contenu réel>\n"
+        "• Contexte & Mots-clés : <3 à 6 mots-clés ou thèmes>"
+    )
+    try:
+        out = await chat_completion(
+            base_url,
+            [{"role": "user", "content": prompt}],
+            model,
+            temperature=0.1,
+            max_tokens=900 if is_reasoning_model(model) else 260,
+            timeout=35.0,
+            fast_mode=fast_mode,
+        )
+        clean = (out or "").strip()
+        return clean or None
+    except LMStudioError:
+        return None

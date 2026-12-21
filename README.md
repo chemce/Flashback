@@ -11,7 +11,8 @@ Your web pages, PDF documents, YouTube videos, and social videos (Facebook, Inst
 
 ## Key Features
 
-- **Smart Capture**: triggers after full page load + 3 seconds of active tab dwell (ignores Incognito windows, browser system pages, and excluded domains).
+- **Smart Capture & Clean Extraction**: triggers after full page load + 3 seconds of active tab dwell (ignores Incognito windows, browser system pages, and excluded domains). Prioritizes active photo/video modals, scopes social feeds (Facebook, Instagram, TikTok, X, Reddit, Threads) to the visible viewport, strips social UI counters/boilerplate instantly without AI, and offers an optional **AI Text Structuring** toggle (off by default, with performance warning & confirmation).
+- **OpenAI-Compatible Relay (`/v1/*`) — Share VRAM Models**: Flashback exposes `/v1/models`, `/v1/chat/completions` (with streaming), and `/v1/embeddings` on **`http://127.0.0.1:8765/v1`**, allowing other local-AI Chrome extensions (such as **Orbit AI**) to reuse the exact model already loaded in VRAM without running LM Studio or loading it twice.
 - **Context Menu (Right-Click)**: *Remember this page / selection / image* on demand.
 - **Global Shortcut**: `Alt+Shift+F` to open Flashback from any tab.
 - **Videos & Social Media**: extracts YouTube transcripts (45-second timestamped chunks) or falls back to periodic video frame capture, plus dedicated detection for Facebook, Instagram, TikTok, Vimeo, and Twitch videos.
@@ -29,7 +30,7 @@ Your web pages, PDF documents, YouTube videos, and social videos (Facebook, Inst
 ```text
 Flashback/
 ├── backend/
-│   ├── main.py              # FastAPI server (http://127.0.0.1:8765)
+│   ├── main.py              # FastAPI server & OpenAI /v1/* relay (http://127.0.0.1:8765)
 │   ├── database.py          # SQLite storage + NumPy cosine similarity + FTS5 + RAG reranker
 │   ├── lmstudio_client.py   # /v1/models, /v1/embeddings, /v1/chat/completions (+ VLM) client
 │   ├── youtube_handler.py   # YouTube transcript extractor (45s timestamped chunks)
@@ -83,7 +84,7 @@ By default, all personal data is stored in `D:\Flashback\` (or `%USERPROFILE%\Fl
 
 ### 2. Download and Start the Backend
 
-1. Clone this repository (`git clone https://github.com/chemce/Flashback.git`) or unzip the release archive into a folder of your choice (e.g., `C:\Apps\Flashback` or `Desktop\Flashback`).
+1. Clone this repository (`git clone https://github.com/chemce/Flashback.git`) or download **`Flashback_v0.4.zip`** from [Releases](https://github.com/chemce/Flashback/releases) and unzip it into a folder of your choice (e.g., `C:\Apps\Flashback` or `Desktop\Flashback`).
 2. Double-click **`backend\start_tray.bat`** (recommended, runs silently in the system tray) or **`backend\start_server.bat`**.
    - On first launch, `uv` automatically installs Python and dependencies into `backend\.venv`.
    - Once ready, the **Flashback** icon appears in the Windows system tray (bottom-right, near the clock).
@@ -96,6 +97,13 @@ By default, all personal data is stored in `D:\Flashback\` (or `%USERPROFILE%\Fl
 3. Click **Load unpacked**.
 4. Select the **`Flashback\extension\`** folder.
 5. Click the **Flashback** toolbar icon (or press **`Alt+Shift+F`**) to open the interface.
+
+### 4. Optional: Share Flashback's Model with Other Extensions (e.g., Orbit AI)
+
+Any Chrome extension supporting an OpenAI / LM Studio-compatible local server can reuse Flashback's model already loaded in VRAM instead of running LM Studio separately:
+
+- **Server URL**: `http://127.0.0.1:8765/v1`
+- **Model**: `Auto` *(Flashback lists your active Chat/VLM generation model first)*
 
 ---
 

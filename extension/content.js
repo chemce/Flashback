@@ -122,10 +122,21 @@
     "P", "SECTION", "ARTICLE", "LI", "BLOCKQUOTE", "PRE", "TR", "DIV", "HEADER", "MAIN",
   ]);
 
-  function collectTextFromRoot(rootEl) {
+  function isOutsideViewport(el, vh) {
+    try {
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+      return rect.bottom < -40 || rect.top > vh + 40;
+    } catch {
+      return false;
+    }
+  }
+
+  function collectTextFromRoot(rootEl, { viewportOnly = false } = {}) {
     if (!rootEl) return "";
     const out = [];
     const seenHeadings = new Set();
+    const vh = window.innerHeight || 720;
 
     function walk(node) {
       if (!node) return;
@@ -137,11 +148,17 @@
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       if (SKIP_TAGS.has(node.tagName)) return;
       const role = node.getAttribute("role");
-      if (role === "navigation" || role === "contentinfo" || role === "menu") return;
+      if (role === "navigation" || role === "contentinfo" || role === "menu" || role === "complementary") return;
       if (isElementHidden(node)) return;
 
       const tag = node.tagName;
       const hPrefix = HEADING_PREFIX[tag];
+      const isBlock = BLOCK_TAGS.has(tag);
+
+      if (viewportOnly && node !== rootEl && (isBlock || hPrefix || role === "article")) {
+        if (isOutsideViewport(node, vh)) return;
+      }
+
       if (hPrefix) {
         const hText = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
         if (hText && hText.length <= 180 && !seenHeadings.has(hText)) {
@@ -151,7 +168,6 @@
         return;
       }
 
-      const isBlock = BLOCK_TAGS.has(tag);
       if (isBlock) out.push("\n\n");
       for (const child of node.childNodes) {
         walk(child);
@@ -168,7 +184,72 @@
       .trim();
   }
 
-  function collectImageDescriptions(rootEl) {
+  const UI_NOISE_LINES = new Set([
+    "suivi", "suivi(e)", "suivre", "s'abonner", "abonné", "abonne", "abonnement", "rejoindre",
+    "en voir plus", "voir plus", "voir moins", "masquer la traduction", "voir la traduction",
+    "voir l’original", "voir l'original", "notez cette traduction",
+    "audio d'origine", "son original", "j'aime", "aime", "commenter", "partager",
+    "envoyer", "enregistrer", "répondre", "plus", "options", "plus pertinent",
+    "en ligne", "indicateur de statut en ligne", "active now", "actif maintenant",
+    "cette publication vous intéresse-t-elle ?", "elle m’intéresse", "elle m'intéresse",
+    "elle ne m’intéresse pas", "elle ne m'intéresse pas",
+    "créer une publication", "créer une story", "stories", "publications du fil", "reels",
+    "invitations", "voir tout", "confirmer", "supprimer", "anniversaire", "anniversaires",
+    "amis", "ami(e)s", "souvenirs", "enregistrements", "groupes", "marketplace", "fils", "meta ai",
+    "follow", "following", "subscribe", "subscribed", "join", "see more", "show more", "show less",
+    "see translation", "hide translation", "see original", "rate this translation",
+    "original audio", "like", "comment", "share", "send", "save", "reply", "more",
+    "sponsored", "sponsorisé", "publicité", "suggestions"
+  ]);
+
+  function cleanExtractedNoise(rawText) {
+    if (!rawText) return "";
+    const lines = String(rawText).split(/\r?\n/);
+    const cleaned = [];
+    let prevNorm = "";
+    for (const rawLine of lines) {
+      let line = rawLine.replace(/\s+/g, " ").trim();
+      if (!line) continue;
+      // Strip Facebook verified badge tooltip boilerplate (with or without leading "Compte vérifié")
+      line = line.replace(/(?:Compte vérifié\s*)?Les comptes avec un badge Vérifié[^.\n]*\.(?:\s*Il peut s[’']agir[^.\n]*\.)?/gi, "").trim();
+      if (!line) continue;
+      const withoutHeading = line.replace(/^#{1,4}\s+/, "").trim();
+      if (!withoutHeading) continue;
+      // Drop isolated numeric counters, "+5", or tiny relative timestamps ("1 j", "2 h", "3 min")
+      if (/^[+]?\d+(?:[.,]\d+)?\s*[kKmMbB]?$/.test(withoutHeading)) continue;
+      if (/^\d+\s*(j|h|m|min|s|sem|d|hr|hrs|w|mo|y)$/i.test(withoutHeading)) continue;
+      const low = withoutHeading.toLowerCase();
+      if (UI_NOISE_LINES.has(low)) continue;
+      if (/^voir \d+ réponses?$/i.test(low) || /^view \d+ repl(y|ies)$/i.test(low)) continue;
+      if (/^commenter en tant que /i.test(low) || /^quoi de neuf,/i.test(low) || /^c['’]est l['’]anniversaire de /i.test(low)) continue;
+      if (low === "suggestions partagé avec : public" || low === "partagé avec : public" || low === "partagé avec : groupe public") continue;
+      if (low.endsWith("· audio d'origine") || low.endsWith("· original audio")) {
+        const authorOnly = withoutHeading.replace(/\s*[·•-]\s*(audio d'origine|original audio)\s*$/i, "").trim();
+        if (authorOnly && authorOnly.toLowerCase() !== prevNorm) {
+          prevNorm = authorOnly.toLowerCase();
+          cleaned.push(authorOnly);
+        }
+        continue;
+      }
+      if (low === prevNorm) continue;
+      prevNorm = low;
+      cleaned.push(line);
+    }
+    return cleaned.join("\n\n").trim();
+  }
+
+  function collectPageMetadata() {
+    const pick = (sel) => {
+      const el = document.querySelector(sel);
+      return el ? (el.getAttribute("content") || "").replace(/\s+/g, " ").trim() : "";
+    };
+    const ogTitle = pick('meta[property="og:title"]');
+    const ogDesc = pick('meta[property="og:description"]') || pick('meta[name="description"]');
+    const author = pick('meta[name="author"]');
+    return { ogTitle, ogDesc, author };
+  }
+
+  function collectImageDescriptions(rootEl, { viewportOnly = false } = {}) {
     if (!rootEl) {
       return {
         descriptions: [],
@@ -177,6 +258,7 @@
         visibleImageArea: 0,
       };
     }
+    const vh = window.innerHeight || 720;
     const seen = new Set();
     const descriptions = [];
     let hasLargeVisibleImage = false;
@@ -187,6 +269,8 @@
     const pushCandidate = (raw) => {
       const clean = (raw || "").replace(/\s+/g, " ").trim();
       if (clean.length < 3 || seen.has(clean.toLowerCase())) return;
+      if (/,\s*(voir la story|see story)$/i.test(clean)) return;
+      if (/^(en ligne|indicateur de statut|photo de profil|profile picture|peut être une (image|illustration) de|may be an (image|illustration) of)/i.test(clean)) return;
       if (totalLen >= 3000) return;
       seen.add(clean.toLowerCase());
       descriptions.push(clean);
@@ -197,6 +281,7 @@
     for (const img of imgs) {
       if (isElementHidden(img)) continue;
       const rect = img.getBoundingClientRect();
+      if (viewportOnly && (rect.bottom < -40 || rect.top > vh + 40)) continue;
       const w = rect.width || img.naturalWidth || 0;
       const h = rect.height || img.naturalHeight || 0;
       if (w > 0 && h > 0 && (w < 48 || h < 48)) {
@@ -362,22 +447,64 @@
     };
   }
 
+  function findActiveVisibleDialog() {
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'));
+    if (!dialogs.length) return null;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const viewportArea = Math.max(1, vw * vh);
+    let best = null;
+    let bestArea = 0;
+
+    for (const dlg of dialogs) {
+      if (isElementHidden(dlg)) continue;
+      const rect = dlg.getBoundingClientRect();
+      if (rect.width < 260 || rect.height < 200) continue;
+      const ix = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+      const iy = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+      const area = ix * iy;
+      if (area < viewportArea * 0.25) continue;
+      if (area >= bestArea) {
+        bestArea = area;
+        best = dlg;
+      }
+    }
+    return best;
+  }
+
   function extractPageContent() {
     const isDirectImage =
       Boolean(document.contentType && document.contentType.toLowerCase().startsWith("image/")) ||
       /\.(jpe?g|png|webp|gif|avif|bmp)$/i.test(location.pathname || "");
 
     const videoCtx = detectVideoContext();
+    const activeDialog = videoCtx.dialogRoot || findActiveVisibleDialog();
+    const viewportOnly = Boolean(videoCtx.isSocialHost && !activeDialog);
 
     const mainCandidate =
-      videoCtx.dialogRoot ||
+      activeDialog ||
       document.querySelector("main") ||
       document.querySelector("article") ||
       document.querySelector('[role="main"]');
 
-    let text = mainCandidate ? collectTextFromRoot(mainCandidate) : "";
-    if (!videoCtx.dialogRoot && text.length < 250 && document.body) {
-      text = collectTextFromRoot(document.body);
+    let text = mainCandidate ? collectTextFromRoot(mainCandidate, { viewportOnly }) : "";
+    if (!activeDialog && text.length < 250 && document.body) {
+      text = collectTextFromRoot(document.body, { viewportOnly });
+    }
+    text = cleanExtractedNoise(text);
+    const meta = collectPageMetadata();
+    const metaParts = [];
+    if (meta.ogTitle && (!text || !text.toLowerCase().includes(meta.ogTitle.toLowerCase().slice(0, 40)))) {
+      metaParts.push(meta.ogTitle);
+    }
+    if (meta.ogDesc && (!text || !text.toLowerCase().includes(meta.ogDesc.toLowerCase().slice(0, 40)))) {
+      metaParts.push(meta.ogDesc);
+    }
+    if (meta.author && (!text || !text.toLowerCase().includes(meta.author.toLowerCase()))) {
+      metaParts.push(`Auteur : ${meta.author}`);
+    }
+    if (metaParts.length > 0) {
+      text = text ? `${metaParts.join(" — ")}\n\n${text}` : metaParts.join(" — ");
     }
 
     const isVideoPage =
@@ -386,13 +513,13 @@
         (videoCtx.hasProminentVideo &&
           (Boolean(videoCtx.dialogRoot) || videoCtx.isPlayingVideo || videoCtx.isSocialHost || text.length < 2500)));
 
-    const rootForImages = videoCtx.dialogRoot || mainCandidate || document.body || document.documentElement;
+    const rootForImages = activeDialog || mainCandidate || document.body || document.documentElement;
     const {
       descriptions,
       hasLargeVisibleImage,
       largeImageCount,
       visibleImageArea,
-    } = collectImageDescriptions(rootForImages);
+    } = collectImageDescriptions(rootForImages, { viewportOnly });
 
     const parts = [];
     if (text) parts.push(text);
