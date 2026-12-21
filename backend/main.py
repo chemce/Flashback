@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -87,6 +88,7 @@ class AppState:
     engine: LocalEngineManager
     reindex: ReindexStatus = field(default_factory=ReindexStatus)
     reindex_task: asyncio.Task[None] | None = None
+    warmup_task: asyncio.Task[None] | None = None
 
 
 _state: AppState | None = None
@@ -111,9 +113,22 @@ def init_state(storage_dir: Path | None = None) -> AppState:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    init_state()
+    st = init_state()
+    if (
+        not os.environ.get("PYTEST_CURRENT_TEST")
+        and (st.config.ai_backend or "auto").lower() != "lmstudio"
+        and st.engine.get_engine_binary() is not None
+    ):
+        st.warmup_task = asyncio.create_task(
+            st.engine.warmup_installed_models(
+                st.config.embedding_model,
+                st.config.chat_model or st.config.vlm_model,
+            )
+        )
     yield
     if _state is not None:
+        if _state.warmup_task and not _state.warmup_task.done():
+            _state.warmup_task.cancel()
         if _state.reindex_task and not _state.reindex_task.done():
             _state.reindex_task.cancel()
         await _state.engine.shutdown()
@@ -479,7 +494,7 @@ async def _run_vlm_enrich_job(targets: list[dict[str, Any]], vlm_model: str, vlm
             if desc:
                 vec = await _embed_single(
                     state,
-                    f"{cap['title'] or ''}\n[Description visuelle] {desc}".strip(),
+                    f"{cap['title'] or ''}\n{_format_vlm_block(desc)}".strip(),
                 )
                 state.db.add_visual_description_to_capture(
                     int(cap["id"]),
@@ -496,6 +511,13 @@ async def _run_vlm_enrich_job(targets: list[dict[str, Any]], vlm_model: str, vlm
     finally:
         state.reindex.running = False
         state.reindex.last_completed_at = datetime.now(timezone.utc).isoformat()
+
+
+def _format_vlm_block(vlm_desc: str) -> str:
+    clean = (vlm_desc or "").strip()
+    if not clean:
+        return ""
+    return clean if "[Description visuelle]" in clean else f"[Description visuelle] {clean}"
 
 
 async def _extract_pdf_text_from_url(url: str) -> tuple[str, str] | None:
@@ -598,9 +620,18 @@ async def _smart_hybrid_search(
         cross_script_needed = (has_arabic_db and not has_arabic_query) or (
             not has_arabic_db and has_arabic_query
         )
-        # Only pay extra LLM query-expansion latency when cross-lingual or results are absent/very weak
+        low_emb = (state.config.embedding_model or "").lower()
+        is_multilingual_embed = any(
+            h in low_emb for h in ("bge-m3", "qwen3-embedding", "multilingual", "e5-")
+        )
+        semantic_already_strong = bool(
+            res.get("semantic_used") and is_multilingual_embed and (top_score or 0.0) >= 0.52
+        )
+        # Skip slow LLM query expansion when multilingual vectors already returned strong hits
         needs_expansion = (
-            cross_script_needed or not res["results"] or (top_score or 0.0) < 0.45
+            not res["results"]
+            or (top_score or 0.0) < 0.45
+            or (cross_script_needed and not semantic_already_strong)
         )
 
         if needs_expansion:
@@ -778,7 +809,7 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
                     if vlm_desc:
                         vec = await _embed_single(
                             state,
-                            f"{effective_title}\n[Description visuelle] {vlm_desc}".strip(),
+                            f"{effective_title}\n{_format_vlm_block(vlm_desc)}".strip(),
                         )
                         state.db.add_visual_description_to_capture(
                             dup_id,
@@ -795,6 +826,11 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
 
     vlm_used = False
     if should_run_vlm:
+        embed_warmup_task = None
+        if _can_use_builtin(state, "embedding") and not os.environ.get("PYTEST_CURRENT_TEST"):
+            e_id = state.engine.pick_local_model("embedding", state.config.embedding_model)
+            if e_id:
+                embed_warmup_task = asyncio.create_task(state.engine.ensure_model_running("embed", e_id))
         try:
             vlm_url, vlm_model, _ = await _resolve_vlm_endpoint(state)
         except LocalEngineError:
@@ -810,13 +846,20 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
             )
             if vlm_desc:
                 vlm_used = True
+                vlm_block = _format_vlm_block(vlm_desc)
                 clean_text = (
-                    f"{clean_text}\n\n[Description visuelle] {vlm_desc}".strip()
+                    f"{clean_text}\n\n{vlm_block}".strip()
                     if clean_text
-                    else f"[Description visuelle] {vlm_desc}"
+                    else vlm_block
                 )
+        if embed_warmup_task is not None:
+            await asyncio.gather(embed_warmup_task, return_exceptions=True)
 
-    if state.config.ai_structuring_enabled and len(clean_text) >= 60:
+    if (
+        state.config.ai_structuring_enabled
+        and len(clean_text) >= 60
+        and not clean_text.lstrip().startswith("[Synthèse structurée]")
+    ):
         try:
             chat_url, chat_model, _ = await _resolve_chat_endpoint(state)
         except LocalEngineError:
@@ -1088,7 +1131,7 @@ async def _prepare_rag_context(
 
     lm_info = None
     mode = (state.config.ai_backend or "auto").lower()
-    if mode != "builtin":
+    if mode != "builtin" and not _can_use_builtin(state, "chat"):
         lm_info = await list_models(state.config.lmstudio_url)
     try:
         chat_url, chat_model, is_builtin_chat = await _resolve_chat_endpoint(state, lm_info=lm_info)
@@ -1476,7 +1519,7 @@ async def analyze_single_capture_vlm(capture_id: int) -> dict[str, Any]:
 
     vec = await _embed_single(
         state,
-        f"{cap.get('title') or ''}\n[Description visuelle] {desc}".strip(),
+        f"{cap.get('title') or ''}\n{_format_vlm_block(desc)}".strip(),
     )
     state.db.add_visual_description_to_capture(
         capture_id,

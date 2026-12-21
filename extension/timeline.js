@@ -1244,7 +1244,10 @@
           card.querySelector("[data-vlm-badge]")?.classList.remove("hidden");
           const snippetEl = card.querySelector(".card-snippet");
           if (snippetEl && res.description) {
-            snippetEl.textContent = `[Description visuelle] ${res.description}`;
+            const descText = String(res.description).trim();
+            snippetEl.textContent = descText.includes("[Description visuelle]")
+              ? descText
+              : `[Description visuelle] ${descText}`;
           }
           labelSpan.textContent = "Ré-analyser VLM";
           showToast("Analyse visuelle ajoutée à la capture.");
@@ -1798,6 +1801,108 @@
     }
   }
 
+  let settingsLoaded = false;
+  let settingsDirty = false;
+  let settingsAutoSaveTimer = null;
+
+  function collectSettingsPayload({ includeStorageDir = true } = {}) {
+    const excluded = el.settingExcludedDomains.value
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const payload = {
+      ai_backend:
+        el.settingAiBackend && el.settingAiBackend.value
+          ? el.settingAiBackend.value
+          : "auto",
+      lmstudio_url: el.settingLmUrl.value.trim(),
+      embedding_model: el.settingEmbedManual.value.trim(),
+      chat_model: el.settingChatManual.value.trim(),
+      vlm_enabled: el.settingVlmEnabled.checked,
+      vlm_model: el.settingVlmManual.value.trim(),
+      fast_ai_mode: el.settingFastAiMode.checked,
+      ai_structuring_enabled: el.settingAiStructuringEnabled
+        ? el.settingAiStructuringEnabled.checked
+        : false,
+      youtube_interval_seconds: Number(el.settingYtInterval.value || 15),
+      retention_days: Number(el.settingRetentionDays.value || 0),
+      excluded_domains: excluded,
+    };
+    if (includeStorageDir) {
+      payload.storage_dir = el.settingStorageDir.value.trim();
+    }
+    return payload;
+  }
+
+  async function saveSettings({ silent = false, includeStorageDir = true } = {}) {
+    if (!settingsLoaded) return;
+    if (settingsAutoSaveTimer) {
+      clearTimeout(settingsAutoSaveTimer);
+      settingsAutoSaveTimer = null;
+    }
+    const payload = collectSettingsPayload({ includeStorageDir });
+    if (!silent) el.saveSettingsBtn.disabled = true;
+    try {
+      const res = await apiFetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        timeoutMs: 30000,
+        body: JSON.stringify(payload),
+      });
+      settingsDirty = false;
+      notifyBackgroundSettingsSync();
+      if (res.stats) renderStatsDashboard(res.stats);
+      await refreshHealth();
+      if (silent) {
+        showToast("Paramètres sauvegardés automatiquement.", 1800);
+      } else {
+        showSettingsFeedback("Paramètres enregistrés avec succès.");
+      }
+    } catch (err) {
+      if (!silent) {
+        showSettingsFeedback(`Erreur de sauvegarde : ${err.message}`, true);
+      }
+    } finally {
+      if (!silent) el.saveSettingsBtn.disabled = false;
+    }
+  }
+
+  function flushSettingsOnExit() {
+    if (!settingsLoaded || !settingsDirty) return;
+    if (settingsAutoSaveTimer) {
+      clearTimeout(settingsAutoSaveTimer);
+      settingsAutoSaveTimer = null;
+    }
+    settingsDirty = false;
+    try {
+      fetch(`${API_BASE}/api/settings`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(collectSettingsPayload({ includeStorageDir: true })),
+        keepalive: true,
+      }).catch(() => {});
+      notifyBackgroundSettingsSync();
+    } catch {
+      // Ignore exit errors
+    }
+  }
+
+  function scheduleSettingsAutoSave({ immediate = false, includeStorageDir = false } = {}) {
+    if (!settingsLoaded) return;
+    settingsDirty = true;
+    if (settingsAutoSaveTimer) {
+      clearTimeout(settingsAutoSaveTimer);
+      settingsAutoSaveTimer = null;
+    }
+    if (immediate) {
+      saveSettings({ silent: true, includeStorageDir });
+      return;
+    }
+    settingsAutoSaveTimer = setTimeout(() => {
+      saveSettings({ silent: true, includeStorageDir });
+    }, 650);
+  }
+
   async function loadSettingsView() {
     try {
       const data = await apiFetch("/api/settings");
@@ -1822,6 +1927,8 @@
       el.settingYtInterval.value = cfg.youtube_interval_seconds || 15;
       el.settingRetentionDays.value = cfg.retention_days ?? 90;
       el.settingExcludedDomains.value = (cfg.excluded_domains || []).join("\n");
+      settingsLoaded = true;
+      settingsDirty = false;
 
       await refreshLmStudioModels();
     } catch (err) {
@@ -1842,6 +1949,9 @@
   // Navigation
   // -------------------------------------------------------------------------
   function switchView(target) {
+    if (state.view === "settings" && target !== "settings" && settingsDirty) {
+      saveSettings({ silent: true, includeStorageDir: true });
+    }
     state.view = target;
     const isSettings = target === "settings";
     el.timelineView.classList.toggle("hidden", isSettings);
@@ -2042,6 +2152,8 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ ai_structuring_enabled: enabled }),
         });
+        settingsDirty = false;
+        notifyBackgroundSettingsSync();
         showToast(enabled ? "Structuration IA activée." : "Structuration IA désactivée.");
       } catch (err) {
         el.settingAiStructuringEnabled.checked = !enabled;
@@ -2049,50 +2161,38 @@
       }
     });
 
+    el.settingsForm.addEventListener("input", (e) => {
+      if (!settingsLoaded) return;
+      if (e.target === el.settingStorageDir) {
+        settingsDirty = true;
+        return;
+      }
+      scheduleSettingsAutoSave({ immediate: false, includeStorageDir: false });
+    });
+
+    el.settingsForm.addEventListener("change", (e) => {
+      if (!settingsLoaded) return;
+      if (e.target === el.settingAiStructuringEnabled) return;
+      if (e.target === el.settingStorageDir) {
+        scheduleSettingsAutoSave({ immediate: true, includeStorageDir: true });
+        return;
+      }
+      scheduleSettingsAutoSave({ immediate: true, includeStorageDir: false });
+    });
+
+    window.addEventListener("pagehide", flushSettingsOnExit);
+    window.addEventListener("beforeunload", flushSettingsOnExit);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        flushSettingsOnExit();
+      }
+    });
+
     el.refreshModelsBtn.addEventListener("click", refreshLmStudioModels);
 
     el.settingsForm.addEventListener("submit", async (e) => {
       e.preventDefault();
-      el.saveSettingsBtn.disabled = true;
-      const excluded = el.settingExcludedDomains.value
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-
-      try {
-        const res = await apiFetch("/api/settings", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          timeoutMs: 30000,
-          body: JSON.stringify({
-            storage_dir: el.settingStorageDir.value.trim(),
-            ai_backend:
-              el.settingAiBackend && el.settingAiBackend.value
-                ? el.settingAiBackend.value
-                : "auto",
-            lmstudio_url: el.settingLmUrl.value.trim(),
-            embedding_model: el.settingEmbedManual.value.trim(),
-            chat_model: el.settingChatManual.value.trim(),
-            vlm_enabled: el.settingVlmEnabled.checked,
-            vlm_model: el.settingVlmManual.value.trim(),
-            fast_ai_mode: el.settingFastAiMode.checked,
-            ai_structuring_enabled: el.settingAiStructuringEnabled
-              ? el.settingAiStructuringEnabled.checked
-              : false,
-            youtube_interval_seconds: Number(el.settingYtInterval.value || 15),
-            retention_days: Number(el.settingRetentionDays.value || 0),
-            excluded_domains: excluded,
-          }),
-        });
-        notifyBackgroundSettingsSync();
-        if (res.stats) renderStatsDashboard(res.stats);
-        await refreshHealth();
-        showSettingsFeedback("Paramètres enregistrés avec succès.");
-      } catch (err) {
-        showSettingsFeedback(`Erreur de sauvegarde : ${err.message}`, true);
-      } finally {
-        el.saveSettingsBtn.disabled = false;
-      }
+      await saveSettings({ silent: false, includeStorageDir: true });
     });
 
     el.manualPurgeBtn.addEventListener("click", async () => {

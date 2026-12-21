@@ -1010,6 +1010,8 @@ class LocalEngineManager:
             )
             ngl_candidates = ("0",) if force_cpu else ("99", "0")
             for ngl_layers in ngl_candidates:
+                ctx_size = "4096" if slot == "embed" else "6144"
+                n_parallel = "1" if slot == "embed" else "2"
                 cmd = [
                     str(binary),
                     "-m",
@@ -1019,16 +1021,18 @@ class LocalEngineManager:
                     "--port",
                     str(port),
                     "-c",
-                    "8192",
+                    ctx_size,
+                    "-np",
+                    n_parallel,
                     "-ngl",
                     ngl_layers,
                 ]
                 if slot == "embed":
                     cmd.append("--embeddings")
                 else:
-                    cmd.append("--jinja")
+                    cmd.extend(["--jinja", "--cache-reuse", "256"])
                 if mmproj_path is not None:
-                    cmd.extend(["--mmproj", str(mmproj_path)])
+                    cmd.extend(["--mmproj", str(mmproj_path), "--image-max-tokens", "1024"])
 
                 log_file = self.engine_dir / f"{slot}.log"
                 log_fp = open(log_file, "ab")
@@ -1058,6 +1062,22 @@ class LocalEngineManager:
                     if ngl_layers == "0":
                         raise
             raise LocalEngineError(f"Impossible de démarrer {spec.name}.")
+
+    async def warmup_installed_models(
+        self, embed_model: str = "", gen_model: str = ""
+    ) -> None:
+        """Preload installed embed & chat/VLM models concurrently so the first query is instant."""
+        if self.get_engine_binary() is None:
+            return
+        tasks = []
+        e_id = self.pick_local_model("embedding", embed_model)
+        if e_id:
+            tasks.append(self.ensure_model_running("embed", e_id))
+        g_id = self.pick_local_model("chat", gen_model) or self.pick_local_model("vlm", gen_model)
+        if g_id:
+            tasks.append(self.ensure_model_running("gen", g_id))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def shutdown(self) -> None:
         for task in list(self._download_tasks.values()):

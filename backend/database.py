@@ -839,8 +839,12 @@ class FlashbackDB:
         self.text_dir = self.storage_dir / "text"
         self._lock = threading.RLock()
         self._fts_enabled = False
+        self._vec_cache: dict[tuple[str, int], tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]] = {}
         self._conn = self._connect()
         self._init_schema()
+
+    def _invalidate_vec_cache(self) -> None:
+        self._vec_cache.clear()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -1060,7 +1064,12 @@ class FlashbackDB:
         vec: np.ndarray | None,
         embedding_model: str | None,
     ) -> None:
-        tag_text = f"[Description visuelle] {vlm_desc.strip()}"
+        clean_desc = (vlm_desc or "").strip()
+        tag_text = (
+            clean_desc
+            if "[Description visuelle]" in clean_desc
+            else f"[Description visuelle] {clean_desc}"
+        )
         with self._lock:
             row = self._conn.execute(
                 "SELECT source_type, url, domain, title, text_path, full_text, tags FROM captures WHERE id = ?",
@@ -1131,6 +1140,7 @@ class FlashbackDB:
                     (chunk_id, capture_id, row["title"] or "", row["domain"] or "", tag_text),
                 )
             self._conn.commit()
+            self._invalidate_vec_cache()
 
     def has_youtube_transcript(self, video_id: str) -> int | None:
         with self._lock:
@@ -1258,6 +1268,7 @@ class FlashbackDB:
                     )
 
             self._conn.commit()
+            self._invalidate_vec_cache()
 
         return {
             "capture_id": capture_id,
@@ -1322,6 +1333,7 @@ class FlashbackDB:
                     (arr.tobytes(), embedding_model, int(arr.shape[0]), chunk_id),
                 )
             self._conn.commit()
+            self._invalidate_vec_cache()
 
     def get_timeline(
         self,
@@ -1524,6 +1536,63 @@ class FlashbackDB:
             langs.append("chinois")
         return list(dict.fromkeys(langs))
 
+    def _get_normalized_vectors(
+        self, embedding_model: str, q_dim: int
+    ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]] | None:
+        """Return cached (chunk_ids, mat_unit, meta_rows) for (embedding_model, q_dim)."""
+        cache_key = (embedding_model, q_dim)
+        cached = self._vec_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        rows = self._conn.execute(
+            """
+            SELECT
+                ch.id AS chunk_id,
+                ch.capture_id,
+                ch.chunk_text,
+                ch.start_time,
+                ch.deep_link,
+                ch.embedding,
+                cap.source_type,
+                cap.url,
+                cap.domain,
+                cap.title,
+                cap.video_id,
+                cap.timestamp_sec,
+                cap.text_path,
+                cap.image_path,
+                cap.created_at,
+                cap.created_epoch,
+                cap.vlm_status,
+                cap.tags
+            FROM chunks ch
+            JOIN captures cap ON cap.id = ch.capture_id
+            WHERE ch.embedding IS NOT NULL
+              AND ch.embedding_model = ?
+              AND ch.embedding_dim = ?
+            ORDER BY ch.id ASC
+            """,
+            (embedding_model, q_dim),
+        ).fetchall()
+        if not rows:
+            return None
+
+        cids = np.array([int(r["chunk_id"]) for r in rows], dtype=np.int64)
+        mat = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms = np.where(norms == 0.0, 1.0, norms)
+        mat_unit = mat / norms
+        meta_rows = []
+        for r in rows:
+            d = dict(r)
+            d.pop("embedding", None)
+            meta_rows.append(d)
+
+        entry = (cids, mat_unit, meta_rows)
+        self._vec_cache[cache_key] = entry
+        return entry
+
     def _score_single_query(
         self,
         *,
@@ -1546,52 +1615,42 @@ class FlashbackDB:
                 if q_norm_val > 0.0:
                     q_unit = q / q_norm_val
                     q_dim = int(q_unit.shape[0])
+                    cached_vecs = self._get_normalized_vectors(embedding_model, q_dim)
 
-                    rows = self._conn.execute(
-                        f"""
-                        SELECT
-                            ch.id AS chunk_id,
-                            ch.capture_id,
-                            ch.chunk_text,
-                            ch.start_time,
-                            ch.deep_link,
-                            ch.embedding,
-                            cap.source_type,
-                            cap.url,
-                            cap.domain,
-                            cap.title,
-                            cap.video_id,
-                            cap.timestamp_sec,
-                            cap.text_path,
-                            cap.image_path,
-                            cap.created_at,
-                            cap.created_epoch,
-                            cap.vlm_status,
-                            cap.tags
-                        FROM chunks ch
-                        JOIN captures cap ON cap.id = ch.capture_id
-                        WHERE ch.embedding IS NOT NULL
-                          AND ch.embedding_model = ?
-                          AND ch.embedding_dim = ?
-                          {where_sql}
-                        """,
-                        (embedding_model, q_dim, *filter_params),
-                    ).fetchall()
-
-                    if rows:
-                        semantic_used = True
-                        mat = np.vstack(
-                            [np.frombuffer(r["embedding"], dtype=np.float32) for r in rows]
-                        )
-                        norms = np.linalg.norm(mat, axis=1, keepdims=True)
-                        norms = np.where(norms == 0.0, 1.0, norms)
-                        mat_unit = mat / norms
-                        sims = mat_unit @ q_unit
-
-                        for r, sim in zip(rows, sims):
-                            cid = int(r["chunk_id"])
-                            semantic_scores[cid] = float(max(0.0, sim))
-                            chunk_rows_cache[cid] = dict(r)
+                    if cached_vecs is not None:
+                        cids_all, mat_unit_all, meta_all = cached_vecs
+                        if where_sql:
+                            allowed_rows = self._conn.execute(
+                                f"""
+                                SELECT ch.id
+                                FROM chunks ch
+                                JOIN captures cap ON cap.id = ch.capture_id
+                                WHERE ch.embedding IS NOT NULL
+                                  AND ch.embedding_model = ?
+                                  AND ch.embedding_dim = ?
+                                  {where_sql}
+                                """,
+                                (embedding_model, q_dim, *filter_params),
+                            ).fetchall()
+                            allowed_set = {int(r[0]) for r in allowed_rows}
+                            active_indices = [
+                                i for i, cid in enumerate(cids_all.tolist()) if cid in allowed_set
+                            ]
+                            if active_indices:
+                                semantic_used = True
+                                sims = mat_unit_all[active_indices] @ q_unit
+                                for idx, sim in zip(active_indices, sims):
+                                    row_meta = meta_all[idx]
+                                    cid = int(row_meta["chunk_id"])
+                                    semantic_scores[cid] = float(max(0.0, sim))
+                                    chunk_rows_cache[cid] = row_meta
+                        else:
+                            semantic_used = True
+                            sims = mat_unit_all @ q_unit
+                            for row_meta, sim in zip(meta_all, sims):
+                                cid = int(row_meta["chunk_id"])
+                                semantic_scores[cid] = float(max(0.0, sim))
+                                chunk_rows_cache[cid] = row_meta
 
             keyword_scores: dict[int, float] = {}
             keyword_used = False
@@ -2036,6 +2095,7 @@ class FlashbackDB:
             except sqlite3.OperationalError:
                 pass
             self._conn.commit()
+            self._invalidate_vec_cache()
             try:
                 self._conn.execute("VACUUM")
             except sqlite3.OperationalError:
@@ -2066,6 +2126,7 @@ class FlashbackDB:
                 )
             self._conn.execute("DELETE FROM captures WHERE id = ?", (capture_id,))
             self._conn.commit()
+            self._invalidate_vec_cache()
 
         if row["text_path"]:
             (self.text_dir / row["text_path"]).unlink(missing_ok=True)
@@ -2094,6 +2155,7 @@ class FlashbackDB:
                 f"DELETE FROM captures WHERE id IN ({placeholders})", ids
             )
             self._conn.commit()
+            self._invalidate_vec_cache()
 
         for r in rows:
             if r["text_path"]:

@@ -1920,6 +1920,139 @@ def test_openai_v1_relay_for_external_extensions(client, tmp_path: Path):
         assert seen_req["json"]["model"] == "LFM3-VL-2B"
 
 
+def test_performance_optimizations_cache_and_smart_gating(client):
+    test_client, _storage = client
+    import lmstudio_client
+
+    # 1. Fast loopback helper & LFM3/Qwen3 fast thinking payload
+    assert lmstudio_client._fast_loopback_url("http://localhost:1234/") == "http://127.0.0.1:1234"
+    hinted_lfm = lmstudio_client._apply_fast_thinking_hint(
+        [{"role": "user", "content": "Résume"}], "LFM3-VL-2B", True
+    )
+    assert hinted_lfm[0]["content"].endswith("/no_think")
+    body_8767 = lmstudio_client._build_chat_payload(
+        "http://127.0.0.1:8767",
+        "LFM3-VL-2B",
+        [{"role": "user", "content": "Test"}],
+        temperature=0.1,
+        max_tokens=120,
+        fast_mode=True,
+    )
+    assert body_8767.get("chat_template_kwargs") == {"enable_thinking": False}
+
+    # 2. Vector cache builds once, serves repeated search, and invalidates on capture/reset
+    vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    test_client.post("/api/settings", json={"embedding_model": "bge-m3"})
+    with patch("main.get_embeddings", new=AsyncMock(return_value=[vec])):
+        test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://ar.example/post",
+                "title": "منشور تقني",
+                "text": "شرح الذكاء الاصطناعي المحلي بالعربية.",
+            },
+        )
+        test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://fr.example/guide",
+                "title": "Guide intelligence artificielle locale",
+                "text": "Guide complet sur l'intelligence artificielle locale avec Flashback.",
+            },
+        )
+
+    state = main.get_state()
+    assert len(state.db._vec_cache) == 0
+
+    # 3. With multilingual embedder (bge-m3) and strong semantic hit, skip LLM expansion even with Arabic in DB
+    with (
+        patch("main.get_single_embedding", new=AsyncMock(return_value=vec)),
+        patch("main.expand_query_multilingual", new=AsyncMock()) as mock_exp,
+    ):
+        s_resp = test_client.post(
+            "/api/search",
+            json={"query": "intelligence artificielle locale", "multilingual": True},
+        )
+        assert s_resp.status_code == 200
+        assert len(s_resp.json()["results"]) >= 1
+        mock_exp.assert_not_called()
+
+    assert ("bge-m3", 4) in state.db._vec_cache
+    test_client.post("/api/reset")
+    assert len(state.db._vec_cache) == 0
+
+
+def test_structured_vlm_image_analysis_format_and_no_duplicate_tag(client):
+    test_client, _storage = client
+    import lmstudio_client
+
+    img_b64 = _make_sample_jpeg_b64(640, 360)
+    structured_vlm = (
+        "[Synthèse structurée]\n"
+        "• Sujet / Titre : Coucher de soleil sur la mer\n"
+        "• Description : Soleil orange se couchant à l'horizon.\n"
+        "• Contexte & Mots-clés : paysage, mer, soleil, orange, soir\n\n"
+        "[Description visuelle] :\n"
+        "Contexte de l'image : Vue côtière calme avec reflets dorés sur l'eau."
+    )
+
+    # 1. Verify prompt asks for the exact requested structure
+    captured_prompts = []
+
+    async def fake_chat(_url, messages, _model, **_kwargs):
+        for part in messages[0]["content"]:
+            if part.get("type") == "text":
+                captured_prompts.append(part["text"])
+        return f"```text\n{structured_vlm}\n```"
+
+    import asyncio
+
+    with patch("lmstudio_client.chat_completion", side_effect=fake_chat):
+        out = asyncio.run(
+            lmstudio_client.describe_web_image_vlm(
+                "http://127.0.0.1:1234",
+                img_b64,
+                "Photo Mer",
+                "https://example.com/photo",
+                "LFM3-VL-2B",
+            )
+        )
+    assert out == structured_vlm
+    assert "[Synthèse structurée]" in captured_prompts[0]
+    assert "• Sujet / Titre :" in captured_prompts[0]
+    assert "• Description :" in captured_prompts[0]
+    assert "• Contexte & Mots-clés :" in captured_prompts[0]
+    assert "[Description visuelle] :" in captured_prompts[0]
+    assert "Contexte de l'image :" in captured_prompts[0]
+
+    # 2. Verify storing structured VLM on capture does not duplicate [Description visuelle]
+    test_client.post("/api/settings", json={"vlm_enabled": True, "vlm_model": "LFM3-VL-2B"})
+    vec = np.ones(4, dtype=np.float32)
+    with (
+        patch("main.list_models", return_value={"connected": True, "models": ["LFM3-VL-2B"], "error": None}),
+        patch("main.describe_web_image_vlm", new=AsyncMock(return_value=structured_vlm)),
+        patch("main.get_embeddings", new=AsyncMock(return_value=[vec])),
+    ):
+        cap_resp = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://example.com/sunset.jpg",
+                "title": "Sunset",
+                "text": "",
+                "image_base64": img_b64,
+            },
+        )
+        assert cap_resp.status_code == 200
+        cap_id = cap_resp.json()["capture_id"]
+
+    detail = test_client.get(f"/api/captures/{cap_id}").json()
+    assert detail["full_text"].count("[Description visuelle]") == 1
+    assert "[Synthèse structurée]" in detail["full_text"]
+    assert "Contexte de l'image :" in detail["full_text"]
+
+
+
+
 
 
 

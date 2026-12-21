@@ -4,13 +4,20 @@ import base64
 import io
 import json
 import re
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
 import numpy as np
 from PIL import Image
+
+_ORIGIN_HTTPX_CLIENT = httpx.AsyncClient
+_SHARED_HTTP_CLIENT: httpx.AsyncClient | None = None
+_MODELS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_MODELS_CACHE_TTL = 8.0
 
 _EXPANSION_CACHE: OrderedDict[tuple[str, tuple[str, ...], str], list[str]] = OrderedDict()
 _EXPANSION_CACHE_MAX = 128
@@ -48,21 +55,63 @@ def _normalize_base_url(base_url: str) -> str:
     return (base_url or "http://localhost:1234").strip().rstrip("/")
 
 
+def _fast_loopback_url(base_url: str) -> str:
+    """Avoid Windows IPv6 ::1 2-second SYN delay on localhost probes."""
+    norm = _normalize_base_url(base_url)
+    return re.sub(r"^(https?://)localhost(?=(:\d+)?(?:/|$))", r"\g<1>127.0.0.1", norm, flags=re.IGNORECASE)
+
+
+@asynccontextmanager
+async def _http_client_ctx(
+    timeout: float | httpx.Timeout,
+) -> AsyncIterator[tuple[httpx.AsyncClient, bool]]:
+    """Reuse keep-alive HTTP connections in production while staying compatible with test mocks."""
+    global _SHARED_HTTP_CLIENT
+    if httpx.AsyncClient is not _ORIGIN_HTTPX_CLIENT:
+        async with httpx.AsyncClient(timeout=timeout) as mocked_client:
+            yield mocked_client, False
+        return
+
+    if _SHARED_HTTP_CLIENT is None or _SHARED_HTTPX_CLOSED(_SHARED_HTTP_CLIENT):
+        _SHARED_HTTP_CLIENT = httpx.AsyncClient(
+            limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+            timeout=60.0,
+        )
+    yield _SHARED_HTTP_CLIENT, True
+
+
+def _SHARED_HTTPX_CLOSED(client: httpx.AsyncClient) -> bool:
+    return bool(getattr(client, "is_closed", False))
+
+
 async def list_models(base_url: str) -> dict[str, Any]:
-    """Query GET /v1/models from LM Studio with a short timeout."""
-    url = f"{_normalize_base_url(base_url)}/v1/models"
+    """Query GET /v1/models from LM Studio with fast loopback and short TTL cache."""
+    norm = _normalize_base_url(base_url)
+    use_cache = httpx.AsyncClient is _ORIGIN_HTTPX_CLIENT
+    if use_cache:
+        cached = _MODELS_CACHE.get(norm)
+        if cached and (time.monotonic() - cached[0]) < _MODELS_CACHE_TTL:
+            return dict(cached[1])
+
+    url = f"{_fast_loopback_url(norm)}/v1/models"
     try:
-        async with httpx.AsyncClient(timeout=3.5) as client:
-            resp = await client.get(url)
+        timeout = httpx.Timeout(connect=0.6, read=1.8, write=1.5, pool=1.0)
+        async with _http_client_ctx(timeout) as (client, pooled):
+            req_kw = {"timeout": timeout} if pooled else {}
+            resp = await client.get(url, **req_kw)
             resp.raise_for_status()
             data = resp.json()
         raw_models = data.get("data", [])
         model_ids = [
             str(m["id"]) for m in raw_models if isinstance(m, dict) and m.get("id")
         ]
-        return {"connected": True, "models": model_ids, "error": None}
+        result = {"connected": True, "models": model_ids, "error": None}
     except Exception as exc:
-        return {"connected": False, "models": [], "error": str(exc)}
+        result = {"connected": False, "models": [], "error": str(exc)}
+
+    if use_cache:
+        _MODELS_CACHE[norm] = (time.monotonic(), dict(result))
+    return result
 
 
 async def get_embeddings(
@@ -82,12 +131,14 @@ async def get_embeddings(
     vectors: list[np.ndarray] = []
 
     try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with _http_client_ctx(45.0) as (client, pooled):
+            req_kw = {"timeout": 45.0} if pooled else {}
             for i in range(0, len(texts), batch_size):
                 batch = [t[:8000] if t else " " for t in texts[i : i + batch_size]]
                 resp = await client.post(
                     url,
                     json={"model": model, "input": batch},
+                    **req_kw,
                 )
                 resp.raise_for_status()
                 payload = resp.json()
@@ -120,6 +171,7 @@ async def get_single_embedding(
 def clear_lmstudio_caches() -> None:
     global _LAST_VLM_ERROR
     _EXPANSION_CACHE.clear()
+    _MODELS_CACHE.clear()
     _LAST_VLM_ERROR = None
 
 
@@ -194,8 +246,9 @@ def is_reasoning_model(model_id: str) -> bool:
 def _apply_fast_thinking_hint(
     messages: list[dict[str, Any]], model: str, fast_mode: bool
 ) -> list[dict[str, Any]]:
-    """Disable extended reasoning overhead on Qwen3-family models when fast_mode is enabled."""
-    if not fast_mode or "qwen3" not in (model or "").lower() or not messages:
+    """Disable extended reasoning overhead on Qwen3 / LFM3 models when fast_mode is enabled."""
+    low_model = (model or "").lower()
+    if not fast_mode or ("qwen3" not in low_model and "lfm3" not in low_model) or not messages:
         return messages
     cloned = [dict(m) for m in messages]
     last = cloned[-1]
@@ -213,6 +266,30 @@ def _apply_fast_thinking_hint(
                 break
         last["content"] = new_parts
     return cloned
+
+
+def _build_chat_payload(
+    base_url: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    *,
+    temperature: float,
+    max_tokens: int,
+    fast_mode: bool,
+    stream: bool = False,
+) -> dict[str, Any]:
+    """Construct an OpenAI chat payload with fast thinking suppression on built-in llama-server."""
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if stream:
+        payload["stream"] = True
+    if fast_mode and ":8767" in _normalize_base_url(base_url):
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    return payload
 
 
 async def chat_completion(
@@ -233,16 +310,17 @@ async def chat_completion(
     prepared_messages = _apply_fast_thinking_hint(messages, model, fast_mode)
 
     async def _post_once(req_messages: list[dict[str, Any]], req_max_tokens: int) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                url,
-                json={
-                    "model": model,
-                    "messages": req_messages,
-                    "temperature": temperature,
-                    "max_tokens": req_max_tokens,
-                },
-            )
+        body = _build_chat_payload(
+            base_url,
+            model,
+            req_messages,
+            temperature=temperature,
+            max_tokens=req_max_tokens,
+            fast_mode=fast_mode,
+        )
+        async with _http_client_ctx(timeout) as (client, pooled):
+            req_kw = {"timeout": timeout} if pooled else {}
+            resp = await client.post(url, json=body, **req_kw)
             if resp.status_code >= 400:
                 detail = ""
                 try:
@@ -320,19 +398,19 @@ async def stream_chat_completion(
     reasoning_buf: list[str] = []
     raw_content_buf = ""
 
+    stream_body = _build_chat_payload(
+        base_url,
+        model,
+        prepared_messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        fast_mode=fast_mode,
+        stream=True,
+    )
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            async with client.stream(
-                "POST",
-                url,
-                json={
-                    "model": model,
-                    "messages": prepared_messages,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                    "stream": True,
-                },
-            ) as resp:
+        async with _http_client_ctx(timeout) as (client, pooled):
+            req_kw = {"timeout": timeout} if pooled else {}
+            async with client.stream("POST", url, json=stream_body, **req_kw) as resp:
                 if resp.status_code >= 400:
                     raw_err = (await resp.aread()).decode("utf-8", errors="ignore")
                     raise LMStudioError(
@@ -389,8 +467,10 @@ async def stream_chat_completion(
         raise LMStudioError(f"Erreur streaming LM Studio : {exc}") from exc
 
 
-def _prepare_vlm_image_data_uri(image_b64: str, max_width: int = 768) -> str:
-    """Resize large screenshots to <=896px wide JPEG for fast, reliable VLM inference."""
+def _prepare_vlm_image_data_uri(
+    image_b64: str, max_width: int = 640, quality: int = 74
+) -> str:
+    """Resize large screenshots cleanly for fast, reliable VLM inference."""
     raw_payload = image_b64.split(",", 1)[1] if "," in image_b64 else image_b64
     try:
         raw_bytes = base64.b64decode(raw_payload)
@@ -400,7 +480,7 @@ def _prepare_vlm_image_data_uri(image_b64: str, max_width: int = 768) -> str:
                 new_h = max(1, int(rgb.height * (max_width / rgb.width)))
                 rgb = rgb.resize((max_width, new_h), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
-            rgb.save(buf, format="JPEG", quality=75, optimize=True)
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
             encoded = base64.b64encode(buf.getvalue()).decode("ascii")
             return f"data:image/jpeg;base64,{encoded}"
     except Exception:
@@ -418,7 +498,11 @@ async def _describe_image_with_prompt(
     if not image_b64 or not model:
         _LAST_VLM_ERROR = "Image ou modèle VLM manquant."
         return None
-    data_uri = _prepare_vlm_image_data_uri(image_b64, max_width=768 if fast_mode else 896)
+    data_uri = _prepare_vlm_image_data_uri(
+        image_b64,
+        max_width=640 if fast_mode else 896,
+        quality=72 if fast_mode else 78,
+    )
     messages = [
         {
             "role": "user",
@@ -478,16 +562,26 @@ async def describe_web_image_vlm(
     *,
     fast_mode: bool = True,
 ) -> str | None:
-    """Describe a web image or visual page in French using LM Studio VLM."""
+    """Describe a web image or visual page in French using LM Studio VLM in a structured format."""
     prompt = (
-        f"Réponds uniquement en français. Décris en 2 à 3 phrases précises ce qui est visible "
-        f"sur les photos ou l'image principale de cette page (« {title} », {url}). "
-        f"Mentionne le thème général (ex : paysage, nature, montagne, mer, forêt, ville, portrait) "
-        f"ainsi que les éléments visuels principaux, les couleurs et tout texte lisible."
+        "Réponds uniquement en français, sans phrase d'introduction ni bloc Markdown, "
+        "en respectant EXACTEMENT ce format :\n\n"
+        "[Synthèse structurée]\n"
+        "• Sujet / Titre : <sujet ou titre court de l'image>\n"
+        "• Description : <1 à 2 phrases précises sur ce qui est visible sur l'image>\n"
+        "• Contexte & Mots-clés : <4 à 8 mots-clés pertinents : thème, objets, couleurs, texte lisible>\n\n"
+        "[Description visuelle] :\n"
+        "Contexte de l'image : <2 à 3 phrases détaillant la scène, les éléments visuels principaux, "
+        "les couleurs et tout texte visible>\n\n"
+        f"Page source : « {title} » ({url})."
     )
-    return await _describe_image_with_prompt(
+    out = await _describe_image_with_prompt(
         base_url, image_b64, prompt, model, fast_mode=fast_mode
     )
+    if not out:
+        return None
+    cleaned = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", out.strip()).strip()
+    return cleaned or None
 
 
 async def expand_query_multilingual(
