@@ -30,6 +30,7 @@ from database import (
     extract_domain,
     extract_rag_search_query,
     extract_site_filter_from_query,
+    get_social_feed_key,
     is_video_url,
     load_config,
     migrate_storage_directory,
@@ -54,7 +55,13 @@ from lmstudio_client import (
     structure_page_text_llm,
 )
 from local_engine import LocalEngineError, LocalEngineManager, MODEL_BY_ID
-from youtube_handler import fetch_and_chunk_transcript
+from youtube_handler import (
+    chunk_transcript_entries,
+    fetch_and_chunk_transcript,
+    get_last_transcript_error,
+    get_last_transcript_status,
+    reset_last_transcript_state,
+)
 
 
 @dataclass
@@ -168,6 +175,7 @@ class CaptureRequest(BaseModel):
     is_video_page: bool = False
     is_pdf: bool = False
     force: bool = False
+    video_key: str | None = None
 
 
 class YouTubeCheckRequest(BaseModel):
@@ -175,6 +183,15 @@ class YouTubeCheckRequest(BaseModel):
     title: str = ""
     url: str = ""
     image_base64: str | None = None
+    transcript_segments: list[dict[str, Any]] | None = None
+    transcript_language: str | None = None
+
+
+class YouTubeCaptionAppendRequest(BaseModel):
+    video_id: str
+    title: str = ""
+    image_base64: str | None = None
+    segments: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SearchRequest(BaseModel):
@@ -687,6 +704,10 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
     if payload.source_type == "youtube_frame":
         ts = max(0, int(payload.timestamp_sec or 0))
         vid = payload.video_id or ""
+        if vid:
+            existing_transcript_id = state.db.has_youtube_transcript(vid)
+            if existing_transcript_id is not None:
+                return {"status": "transcript_exists", "capture_id": existing_transcript_id}
         deep_link = (
             f"https://www.youtube.com/watch?v={vid}&t={ts}s" if vid else payload.url
         )
@@ -720,25 +741,17 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
 
         final_text = description if description else fallback_caption
         vec = await _embed_single(state, f"{payload.title}\n{final_text}")
-        chunks_data = [
-            {
-                "chunk_text": final_text,
-                "start_time": ts,
-                "deep_link": deep_link,
-                "embedding": vec,
-            }
-        ]
-        stored = state.db.insert_capture_with_chunks(
-            source_type="youtube_frame",
-            url=deep_link,
-            title=payload.title or f"YouTube ({vid})",
-            full_text=final_text,
-            chunks_data=chunks_data,
+        stored = state.db.append_youtube_chunk(
             video_id=vid,
-            timestamp_sec=ts,
-            content_hash=c_hash,
-            image_b64=payload.image_base64,
+            title=payload.title or f"YouTube ({vid})",
+            chunk_text=final_text,
+            start_time=ts,
+            deep_link=deep_link,
+            embedding=vec,
             embedding_model=state.config.embedding_model if vec is not None else None,
+            image_b64=payload.image_base64,
+            vlm_used=bool(description),
+            source_type="youtube_frame",
         )
         return {
             "status": "stored" if vec is not None else "stored_pending",
@@ -787,8 +800,16 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
         and (effective_is_image_page or is_video_target or len(clean_text) < 800)
     )
 
-    c_hash = compute_content_hash(payload.url, clean_text or effective_title)
-    dup_id = None if payload.force else state.db.find_recent_duplicate(c_hash, within_seconds=1800)
+    feed_key = None if (payload.force or payload.video_key) else get_social_feed_key(payload.url)
+    if payload.video_key:
+        c_hash = hashlib.sha256(f"social_video::{payload.video_key}".encode()).hexdigest()
+        dup_id = None if payload.force else state.db.find_recent_duplicate(c_hash, within_seconds=86400)
+    elif feed_key:
+        c_hash = hashlib.sha256(f"social_feed::{feed_key}".encode()).hexdigest()
+        dup_id = state.db.find_recent_duplicate(c_hash, within_seconds=86400)
+    else:
+        c_hash = compute_content_hash(payload.url, clean_text or effective_title)
+        dup_id = None if payload.force else state.db.find_recent_duplicate(c_hash, within_seconds=1800)
     if dup_id is not None:
         if should_run_vlm:
             existing = state.db.get_capture_text(dup_id)
@@ -963,11 +984,34 @@ async def youtube_check(payload: YouTubeCheckRequest) -> dict[str, Any]:
             "capture_id": existing_id,
         }
 
-    transcript_data = await asyncio.to_thread(
-        fetch_and_chunk_transcript, payload.video_id, chunk_seconds=45
-    )
+    transcript_data: dict[str, Any] | None = None
+    transcript_source = "none"
+    if payload.transcript_segments:
+        transcript_data = chunk_transcript_entries(
+            payload.transcript_segments,
+            payload.video_id,
+            chunk_seconds=45,
+            language=payload.transcript_language or "unknown",
+        )
+        if transcript_data is not None:
+            transcript_source = "browser"
 
     if transcript_data is None:
+        reset_last_transcript_state()
+        transcript_data = await asyncio.to_thread(
+            fetch_and_chunk_transcript, payload.video_id, chunk_seconds=45
+        )
+        if transcript_data is not None:
+            transcript_source = "api"
+
+    if transcript_data is None:
+        if get_last_transcript_status() == "error":
+            return {
+                "mode": "error",
+                "status": "transcript_fetch_failed",
+                "reason": get_last_transcript_error(),
+                "video_id": payload.video_id,
+            }
         return {
             "mode": "frames",
             "interval_seconds": state.config.youtube_interval_seconds,
@@ -1029,6 +1073,58 @@ async def youtube_check(payload: YouTubeCheckRequest) -> dict[str, Any]:
         "chunks_count": len(chunks_data),
         "language": transcript_data["language"],
         "pending_embedding": pending_embedding,
+    }
+
+
+@app.post("/api/youtube/caption-append")
+async def youtube_caption_append(payload: YouTubeCaptionAppendRequest) -> dict[str, Any]:
+    state = get_state()
+    if state.config.capture_paused:
+        return {"status": "paused"}
+    vid = (payload.video_id or "").strip()
+    if not vid:
+        return {"status": "ignored"}
+
+    existing_transcript_id = state.db.has_youtube_transcript(vid)
+    if existing_transcript_id is not None:
+        return {"status": "transcript_exists", "capture_id": existing_transcript_id}
+
+    chunked = chunk_transcript_entries(payload.segments, vid, chunk_seconds=45)
+    if not chunked or not chunked.get("chunks"):
+        return {"status": "empty"}
+
+    capture_id: int | None = None
+    added = 0
+    for ch in chunked["chunks"]:
+        vec = await _embed_single(state, f"{payload.title or vid}\n{ch['chunk_text']}")
+        res = state.db.append_youtube_chunk(
+            video_id=vid,
+            title=payload.title or f"YouTube ({vid})",
+            chunk_text=ch["chunk_text"],
+            start_time=ch["start_time"],
+            deep_link=ch["deep_link"],
+            embedding=vec,
+            embedding_model=state.config.embedding_model if vec is not None else None,
+            image_b64=payload.image_base64,
+            vlm_used=False,
+            source_type="youtube_frame",
+        )
+        capture_id = res["capture_id"]
+        if not res.get("deduped"):
+            added += 1
+
+    return {"status": "ok", "capture_id": capture_id, "added_chunks": added}
+
+
+@app.post("/api/dedup")
+@app.post("/api/youtube/dedup")
+async def dedup_all_captures() -> dict[str, Any]:
+    state = get_state()
+    res = state.db.merge_all_duplicates()
+    return {
+        "status": "ok",
+        **res,
+        "stats": state.db.get_stats(state.config.embedding_model),
     }
 
 

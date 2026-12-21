@@ -152,6 +152,7 @@
     saveSettingsBtn: $("saveSettingsBtn"),
     settingsReindexBtn: $("settingsReindexBtn"),
     manualPurgeBtn: $("manualPurgeBtn"),
+    dedupYoutubeBtn: $("dedupYoutubeBtn"),
     settingsFeedback: $("settingsFeedback"),
 
     // Danger / Modals / Toast
@@ -1824,7 +1825,7 @@
       ai_structuring_enabled: el.settingAiStructuringEnabled
         ? el.settingAiStructuringEnabled.checked
         : false,
-      youtube_interval_seconds: Number(el.settingYtInterval.value || 15),
+      youtube_interval_seconds: Number(el.settingYtInterval.value || 60),
       retention_days: Number(el.settingRetentionDays.value || 0),
       excluded_domains: excluded,
     };
@@ -1924,7 +1925,7 @@
       }
       el.settingVlmEnabled.checked = Boolean(cfg.vlm_enabled);
       el.settingVlmManual.value = cfg.vlm_model || "";
-      el.settingYtInterval.value = cfg.youtube_interval_seconds || 15;
+      el.settingYtInterval.value = cfg.youtube_interval_seconds || 60;
       el.settingRetentionDays.value = cfg.retention_days ?? 90;
       el.settingExcludedDomains.value = (cfg.excluded_domains || []).join("\n");
       settingsLoaded = true;
@@ -2203,6 +2204,24 @@
         refreshHistogram();
       } catch (err) {
         showSettingsFeedback(`Erreur de purge : ${err.message}`, true);
+      }
+    });
+
+    el.dedupYoutubeBtn?.addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/dedup", { method: "POST" });
+        const totalRemoved = res.total_removed || 0;
+        const ytRemoved = res.removed_captures || 0;
+        const feedRemoved = res.removed_feed_captures || 0;
+        const webRemoved = res.removed_web_captures || 0;
+        showSettingsFeedback(
+          `Fusion terminée : ${totalRemoved} doublon(s) supprimé(s) (YouTube : ${ytRemoved}, Fils sociaux : ${feedRemoved}, Web/Contenus : ${webRemoved}).`
+        );
+        if (res.stats) renderStatsDashboard(res.stats);
+        refreshHistogram();
+        runCurrentViewQuery();
+      } catch (err) {
+        showSettingsFeedback(`Erreur de fusion : ${err.message}`, true);
       }
     });
 

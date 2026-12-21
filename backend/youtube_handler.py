@@ -1,11 +1,38 @@
 from __future__ import annotations
 
 import html
+import logging
 import math
 import re
 from typing import Any
 
 from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api._errors import (
+    NoTranscriptFound,
+    TranscriptsDisabled,
+    VideoUnavailable,
+)
+
+logger = logging.getLogger("flashback.youtube")
+
+_LAST_TRANSCRIPT_STATUS: str = "unknown"
+_LAST_TRANSCRIPT_ERROR: str | None = None
+
+
+def get_last_transcript_status() -> str:
+    """Return status from the most recent fetch_and_chunk_transcript call: ok | no_transcript | error | unknown."""
+    return _LAST_TRANSCRIPT_STATUS
+
+
+def get_last_transcript_error() -> str | None:
+    """Return the last error message from fetch_and_chunk_transcript, if any."""
+    return _LAST_TRANSCRIPT_ERROR
+
+
+def reset_last_transcript_state() -> None:
+    global _LAST_TRANSCRIPT_STATUS, _LAST_TRANSCRIPT_ERROR
+    _LAST_TRANSCRIPT_STATUS = "unknown"
+    _LAST_TRANSCRIPT_ERROR = None
 
 
 def _clean_snippet_text(text: str) -> str:
@@ -13,39 +40,16 @@ def _clean_snippet_text(text: str) -> str:
     return re.sub(r"\s+", " ", unescaped).strip()
 
 
-def fetch_and_chunk_transcript(
+def chunk_transcript_entries(
+    entries: list[Any],
     video_id: str,
     *,
     chunk_seconds: int = 45,
-    preferred_languages: tuple[str, ...] = ("fr", "en"),
+    language: str = "unknown",
+    is_generated: bool = False,
 ) -> dict[str, Any] | None:
-    """Fetch YouTube subtitles (fr -> en -> any available) and chunk into 45s blocks.
-
-    Returns None when no transcript is available so the caller can fall back to frame capture.
-    """
-    if not video_id or not re.match(r"^[A-Za-z0-9_-]{6,20}$", video_id):
-        return None
-
-    try:
-        ytt = YouTubeTranscriptApi()
-        transcript_list = ytt.list(video_id)
-
-        selected = None
-        try:
-            selected = transcript_list.find_transcript(list(preferred_languages))
-        except Exception:
-            for item in transcript_list:
-                selected = item
-                break
-
-        if selected is None:
-            return None
-
-        fetched = selected.fetch()
-        snippets = list(fetched)
-        if not snippets:
-            return None
-    except Exception:
+    """Chunk transcript entries (objects or dicts with text/start) into timed blocks."""
+    if not video_id or not entries:
         return None
 
     chunks: list[dict[str, Any]] = []
@@ -76,9 +80,20 @@ def fetch_and_chunk_transcript(
         block_start = None
         block_texts = []
 
-    for snip in snippets:
-        text = _clean_snippet_text(getattr(snip, "text", ""))
-        start = float(getattr(snip, "start", 0.0))
+    for snip in entries:
+        if isinstance(snip, dict):
+            raw_text = snip.get("text", "")
+            raw_start = snip.get("start", 0.0)
+        else:
+            raw_text = getattr(snip, "text", "")
+            raw_start = getattr(snip, "start", 0.0)
+
+        text = _clean_snippet_text(str(raw_text or ""))
+        try:
+            start = float(raw_start or 0.0)
+        except (TypeError, ValueError):
+            start = 0.0
+
         if not text:
             continue
 
@@ -97,8 +112,79 @@ def fetch_and_chunk_transcript(
         return None
 
     return {
-        "language": getattr(selected, "language_code", "unknown"),
-        "is_generated": bool(getattr(selected, "is_generated", False)),
+        "language": language or "unknown",
+        "is_generated": bool(is_generated),
         "full_text": "\n".join(full_lines),
         "chunks": chunks,
     }
+
+
+def fetch_and_chunk_transcript(
+    video_id: str,
+    *,
+    chunk_seconds: int = 45,
+    preferred_languages: tuple[str, ...] = ("fr", "en"),
+) -> dict[str, Any] | None:
+    """Fetch YouTube subtitles (fr -> en -> any available) and chunk into 45s blocks.
+
+    Updates module status so callers can distinguish between genuinely absent subtitles
+    ("no_transcript") and transient/blocked network errors ("error").
+    """
+    global _LAST_TRANSCRIPT_STATUS, _LAST_TRANSCRIPT_ERROR
+
+    if not video_id or not re.match(r"^[A-Za-z0-9_-]{6,20}$", video_id):
+        _LAST_TRANSCRIPT_STATUS = "no_transcript"
+        _LAST_TRANSCRIPT_ERROR = None
+        return None
+
+    try:
+        ytt = YouTubeTranscriptApi()
+        transcript_list = ytt.list(video_id)
+
+        selected = None
+        try:
+            selected = transcript_list.find_transcript(list(preferred_languages))
+        except Exception:
+            for item in transcript_list:
+                selected = item
+                break
+
+        if selected is None:
+            _LAST_TRANSCRIPT_STATUS = "no_transcript"
+            _LAST_TRANSCRIPT_ERROR = None
+            logger.info("YouTube %s: no transcript track available", video_id)
+            return None
+
+        fetched = selected.fetch()
+        snippets = list(fetched)
+        if not snippets:
+            _LAST_TRANSCRIPT_STATUS = "no_transcript"
+            _LAST_TRANSCRIPT_ERROR = None
+            logger.info("YouTube %s: transcript track is empty", video_id)
+            return None
+    except (TranscriptsDisabled, NoTranscriptFound, VideoUnavailable) as exc:
+        _LAST_TRANSCRIPT_STATUS = "no_transcript"
+        _LAST_TRANSCRIPT_ERROR = str(exc)
+        logger.info("YouTube %s: transcript unavailable (%s)", video_id, type(exc).__name__)
+        return None
+    except Exception as exc:
+        _LAST_TRANSCRIPT_STATUS = "error"
+        _LAST_TRANSCRIPT_ERROR = f"{type(exc).__name__}: {exc}"
+        logger.warning("YouTube %s: transcript fetch failed: %s", video_id, _LAST_TRANSCRIPT_ERROR)
+        return None
+
+    result = chunk_transcript_entries(
+        snippets,
+        video_id,
+        chunk_seconds=chunk_seconds,
+        language=getattr(selected, "language_code", "unknown"),
+        is_generated=bool(getattr(selected, "is_generated", False)),
+    )
+    if result is None:
+        _LAST_TRANSCRIPT_STATUS = "no_transcript"
+        _LAST_TRANSCRIPT_ERROR = None
+        return None
+
+    _LAST_TRANSCRIPT_STATUS = "ok"
+    _LAST_TRANSCRIPT_ERROR = None
+    return result

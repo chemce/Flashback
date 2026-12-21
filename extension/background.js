@@ -24,7 +24,7 @@ const DEFAULT_SETTINGS = {
     "paypal.com",
   ],
   capture_paused: false,
-  youtube_interval_seconds: 15,
+  youtube_interval_seconds: 60,
 };
 
 let cachedSettings = { ...DEFAULT_SETTINGS };
@@ -32,6 +32,108 @@ const pendingTimers = new Map(); // tabId -> { timerId, url }
 const lastCapturedByTab = new Map(); // tabId -> { url, timestamp }
 const checkedYouTubeByTab = new Map(); // tabId -> videoId
 const lastFrameHashByVideo = new Map(); // videoId -> string
+const capturedSocialFeeds = new Set(); // feedKey captured in current browser session
+const capturedFeedVideoKeys = new Set(); // videoKey captured in current browser session
+
+async function hasCapturedFeedVideo(videoKey) {
+  if (!videoKey) return false;
+  if (capturedFeedVideoKeys.has(videoKey)) return true;
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const data = await chrome.storage.session.get("flashback_feed_videos");
+      const list = Array.isArray(data && data.flashback_feed_videos) ? data.flashback_feed_videos : [];
+      for (const item of list) capturedFeedVideoKeys.add(item);
+      return capturedFeedVideoKeys.has(videoKey);
+    }
+  } catch {
+    // Ignore storage.session unavailability
+  }
+  return false;
+}
+
+async function markFeedVideoCaptured(videoKey) {
+  if (!videoKey) return;
+  capturedFeedVideoKeys.add(videoKey);
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      await chrome.storage.session.set({
+        flashback_feed_videos: Array.from(capturedFeedVideoKeys).slice(-200),
+      });
+    }
+  } catch {
+    // Ignore storage.session unavailability
+  }
+}
+
+function getSocialFeedKey(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    let host = (u.hostname || "").toLowerCase();
+    for (const p of ["www.", "m.", "web.", "mobile.", "old."]) {
+      if (host.startsWith(p)) {
+        host = host.slice(p.length);
+        break;
+      }
+    }
+    const path = (u.pathname || "/").replace(/\/+$/, "") || "/";
+    if (host === "facebook.com") {
+      if (path === "/watch" && u.searchParams.has("v")) return null;
+      if (["/", "/home.php", "/watch", "/reels", "/friends", "/bookmarks", "/notifications"].includes(path)) {
+        return `${host}::${path}`;
+      }
+      return null;
+    }
+    if (host === "instagram.com") {
+      return ["/", "/explore", "/reels"].includes(path) ? `${host}::${path}` : null;
+    }
+    if (host === "x.com" || host === "twitter.com") {
+      return ["/", "/home", "/explore", "/following", "/notifications"].includes(path) ? `x.com::${path}` : null;
+    }
+    if (host === "linkedin.com") {
+      return ["/", "/feed"].includes(path) ? `${host}::${path}` : null;
+    }
+    if (host === "tiktok.com") {
+      return ["/", "/foryou", "/following", "/explore"].includes(path) ? `${host}::${path}` : null;
+    }
+    if (host === "reddit.com") {
+      return ["/", "/best", "/hot", "/new", "/top", "/r/popular", "/r/all"].includes(path) ? `${host}::${path}` : null;
+    }
+    if (host === "threads.net" || host === "threads.com") {
+      return ["/", "/for_you", "/following"].includes(path) ? `threads.net::${path}` : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function hasCapturedSocialFeed(feedKey) {
+  if (!feedKey) return false;
+  if (capturedSocialFeeds.has(feedKey)) return true;
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const data = await chrome.storage.session.get("flashback_social_feeds");
+      const list = Array.isArray(data && data.flashback_social_feeds) ? data.flashback_social_feeds : [];
+      for (const item of list) capturedSocialFeeds.add(item);
+      return capturedSocialFeeds.has(feedKey);
+    }
+  } catch {
+    // Ignore storage.session unavailability
+  }
+  return false;
+}
+
+async function markSocialFeedCaptured(feedKey) {
+  if (!feedKey) return;
+  capturedSocialFeeds.add(feedKey);
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      await chrome.storage.session.set({ flashback_social_feeds: Array.from(capturedSocialFeeds) });
+    }
+  } catch {
+    // Ignore storage.session unavailability
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Network & Settings Helpers
@@ -63,7 +165,7 @@ async function syncSettingsFromBackend() {
           ? data.settings.excluded_domains
           : DEFAULT_SETTINGS.excluded_domains,
         capture_paused: Boolean(data.settings.capture_paused),
-        youtube_interval_seconds: Number(data.settings.youtube_interval_seconds) || 15,
+        youtube_interval_seconds: Number(data.settings.youtube_interval_seconds) || 60,
       };
       await chrome.storage.local.set({ flashback_settings: cachedSettings });
     }
@@ -208,6 +310,11 @@ async function computeDataUrlHash(dataUrl) {
 }
 
 async function captureClassicWebPage(tab) {
+  const feedKey = getSocialFeedKey(tab.url);
+  if (feedKey && (await hasCapturedSocialFeed(feedKey))) {
+    return;
+  }
+
   const prev = lastCapturedByTab.get(tab.id);
   if (prev && prev.url === tab.url && Date.now() - prev.timestamp < 60000) {
     return;
@@ -249,6 +356,9 @@ async function captureClassicWebPage(tab) {
       60000
     );
     lastCapturedByTab.set(tab.id, { url: tab.url, timestamp: Date.now() });
+    if (feedKey) {
+      await markSocialFeedCaptured(feedKey);
+    }
   } catch {
     // Backend offline: silently ignore without crashing service worker
   }
@@ -277,18 +387,21 @@ async function handleYouTubeWatch(tab, videoId) {
           title,
           url: `https://www.youtube.com/watch?v=${videoId}`,
           image_base64: imageBase64,
+          transcript_segments: meta && meta.transcript_segments ? meta.transcript_segments : null,
+          transcript_language: meta && meta.transcript_language ? meta.transcript_language : null,
         }),
       },
-      15000
+      25000
     );
 
     checkedYouTubeByTab.set(tab.id, videoId);
 
-    if (res && res.mode === "frames") {
+    if (res && (res.mode === "frames" || res.mode === "error")) {
       await sendTabMessageWithRetry(tab.id, {
         type: "START_YOUTUBE_FRAMES",
         videoId,
-        intervalSeconds: res.interval_seconds || cachedSettings.youtube_interval_seconds || 15,
+        intervalSeconds: res.interval_seconds || cachedSettings.youtube_interval_seconds || 60,
+        enableLiveCaptions: true,
       });
     } else {
       await sendTabMessageWithRetry(tab.id, { type: "STOP_YOUTUBE_FRAMES" });
@@ -560,6 +673,75 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (tab.active && !tab.incognito && !cachedSettings.capture_paused) {
       scheduleCapture(tab.id, newUrl);
     }
+    return false;
+  }
+
+  if (message.type === "SOCIAL_FEED_VIDEO_PLAY" && sender.tab) {
+    (async () => {
+      const tab = sender.tab;
+      if (!tab.active || !canCaptureTab(tab) || cachedSettings.capture_paused) return;
+      const { url, title, text, videoKey } = message;
+      const targetUrl = url || tab.url;
+      if (!targetUrl || isSystemOrUnsupportedUrl(targetUrl) || isDomainExcluded(targetUrl)) return;
+      if (videoKey && (await hasCapturedFeedVideo(videoKey))) return;
+
+      const imageBase64 = await safeCaptureVisibleTab(tab.windowId);
+      try {
+        await fetchJsonWithTimeout(
+          `${BACKEND_URL}/api/capture`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              source_type: "video",
+              url: targetUrl,
+              title: title || tab.title || targetUrl,
+              text: text || "",
+              image_base64: imageBase64,
+              is_image_page: false,
+              is_video_page: true,
+              is_pdf: false,
+              video_key: videoKey || null,
+            }),
+          },
+          60000
+        );
+        if (videoKey) {
+          await markFeedVideoCaptured(videoKey);
+        }
+      } catch {
+        // Backend offline: silently ignore
+      }
+    })();
+    return false;
+  }
+
+  if (message.type === "YOUTUBE_LIVE_CAPTIONS" && sender.tab) {
+    (async () => {
+      const tab = sender.tab;
+      if (!canCaptureTab(tab)) return;
+      const { videoId, title, segments } = message;
+      if (!videoId || !Array.isArray(segments) || segments.length === 0) return;
+      const imageBase64 = tab.active ? await safeCaptureVisibleTab(tab.windowId) : null;
+      try {
+        await fetchJsonWithTimeout(
+          `${BACKEND_URL}/api/youtube/caption-append`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              video_id: videoId,
+              title: title || tab.title || `YouTube (${videoId})`,
+              image_base64: imageBase64,
+              segments,
+            }),
+          },
+          20000
+        );
+      } catch {
+        // Ignore network errors safely
+      }
+    })();
     return false;
   }
 

@@ -47,11 +47,92 @@
   let lastUrl = location.href;
   let ytTimerId = null;
   let ytInitialTimerId = null;
+  let ytCaptionPollId = null;
+  let ytCaptionFlushId = null;
+  let ytCaptionVideoId = null;
+  let ytCaptionBuffer = [];
+  let ytLastCaptionLine = "";
   let spaTimerId = null;
   let ytActiveVideoId = null;
   let tornDown = false;
 
+  function flushYouTubeLiveCaptions() {
+    if (!ytCaptionVideoId || ytCaptionBuffer.length === 0) return;
+    const segments = ytCaptionBuffer.slice();
+    ytCaptionBuffer = [];
+    safeSendMessage({
+      type: "YOUTUBE_LIVE_CAPTIONS",
+      videoId: ytCaptionVideoId,
+      title: getYouTubeTitle(),
+      segments,
+    });
+  }
+
+  function stopYouTubeLiveCaptions() {
+    flushYouTubeLiveCaptions();
+    if (ytCaptionPollId !== null) {
+      clearInterval(ytCaptionPollId);
+      ytCaptionPollId = null;
+    }
+    if (ytCaptionFlushId !== null) {
+      clearInterval(ytCaptionFlushId);
+      ytCaptionFlushId = null;
+    }
+    ytCaptionVideoId = null;
+    ytLastCaptionLine = "";
+  }
+
+  function startYouTubeLiveCaptions(videoId) {
+    stopYouTubeLiveCaptions();
+    if (tornDown || !isContextValid() || !videoId) return;
+    ytCaptionVideoId = videoId;
+
+    ytCaptionPollId = setInterval(() => {
+      if (tornDown || !isContextValid()) {
+        teardown();
+        return;
+      }
+      const currentVid = getYouTubeVideoId(location.href);
+      if (!currentVid || currentVid !== ytCaptionVideoId) {
+        stopYouTubeLiveCaptions();
+        return;
+      }
+      const video =
+        document.querySelector("video.html5-main-video") ||
+        document.querySelector("video");
+      if (!video || video.paused || video.ended) return;
+
+      const segNodes = document.querySelectorAll(".ytp-caption-segment");
+      if (!segNodes || segNodes.length === 0) return;
+      const line = Array.from(segNodes)
+        .map((n) => (n.textContent || "").trim())
+        .filter(Boolean)
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!line || line === ytLastCaptionLine) return;
+      if (ytLastCaptionLine && line.startsWith(ytLastCaptionLine)) {
+        const delta = line.slice(ytLastCaptionLine.length).trim();
+        ytLastCaptionLine = line;
+        if (!delta) return;
+        ytCaptionBuffer.push({
+          text: delta,
+          start: Math.max(0, Math.floor(video.currentTime || 0)),
+        });
+        return;
+      }
+      ytLastCaptionLine = line;
+      ytCaptionBuffer.push({
+        text: line,
+        start: Math.max(0, Math.floor(video.currentTime || 0)),
+      });
+    }, 1500);
+
+    ytCaptionFlushId = setInterval(flushYouTubeLiveCaptions, 25000);
+  }
+
   function stopYouTubeFrames() {
+    stopYouTubeLiveCaptions();
     if (ytInitialTimerId !== null) {
       clearTimeout(ytInitialTimerId);
       ytInitialTimerId = null;
@@ -74,6 +155,9 @@
     window.removeEventListener("popstate", notifyIfUrlChanged);
     window.removeEventListener("hashchange", notifyIfUrlChanged);
     document.removeEventListener("yt-navigate-finish", notifyIfUrlChanged);
+    document.removeEventListener("pointerdown", onSocialUserInteraction, true);
+    document.removeEventListener("click", onSocialUserClick, true);
+    document.removeEventListener("playing", onSocialVideoPlaying, true);
     try {
       if (isContextValid() && chrome.runtime.onMessage.hasListener(onRuntimeMessage)) {
         chrome.runtime.onMessage.removeListener(onRuntimeMessage);
@@ -586,10 +670,124 @@
     return (document.title || "YouTube").replace(/\s*-\s*YouTube\s*$/i, "").trim();
   }
 
+  function extractCaptionTracksFromHtml(htmlText, expectedVideoId) {
+    if (!htmlText) return null;
+    if (expectedVideoId && !htmlText.includes(expectedVideoId)) return null;
+    const marker = '"captionTracks":';
+    const idx = htmlText.indexOf(marker);
+    if (idx === -1) return null;
+    const startBracket = htmlText.indexOf("[", idx + marker.length);
+    if (startBracket === -1) return null;
+    let depth = 0;
+    let inString = false;
+    let escape = false;
+    for (let i = startBracket; i < htmlText.length && i < startBracket + 30000; i++) {
+      const ch = htmlText[i];
+      if (inString) {
+        if (escape) {
+          escape = false;
+        } else if (ch === "\\") {
+          escape = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "[") {
+        depth++;
+      } else if (ch === "]") {
+        depth--;
+        if (depth === 0) {
+          try {
+            const parsed = JSON.parse(htmlText.slice(startBracket, i + 1));
+            return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  async function extractYouTubeTranscript(videoId) {
+    if (!videoId) return null;
+    try {
+      let tracks = null;
+      const scripts = document.scripts || [];
+      for (const s of scripts) {
+        const text = s.textContent || "";
+        if (text.includes('"captionTracks":') && text.includes(videoId)) {
+          tracks = extractCaptionTracksFromHtml(text, videoId);
+          if (tracks) break;
+        }
+      }
+      if (!tracks) {
+        const ctrl = new AbortController();
+        const tId = setTimeout(() => ctrl.abort(), 8000);
+        try {
+          const pageResp = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`, {
+            credentials: "include",
+            signal: ctrl.signal,
+          });
+          if (pageResp.ok) {
+            const html = await pageResp.text();
+            tracks = extractCaptionTracksFromHtml(html, videoId);
+          }
+        } finally {
+          clearTimeout(tId);
+        }
+      }
+      if (!tracks || tracks.length === 0) return null;
+
+      const pickTrack = (langPrefix) =>
+        tracks.find((t) => typeof t.languageCode === "string" && t.languageCode.toLowerCase().startsWith(langPrefix));
+      const chosen = pickTrack("fr") || pickTrack("en") || tracks[0];
+      if (!chosen || !chosen.baseUrl) return null;
+
+      let jsonUrl = chosen.baseUrl;
+      if (jsonUrl.includes("fmt=")) {
+        jsonUrl = jsonUrl.replace(/fmt=[^&]+/, "fmt=json3");
+      } else {
+        jsonUrl += (jsonUrl.includes("?") ? "&" : "?") + "fmt=json3";
+      }
+
+      const ctrl2 = new AbortController();
+      const tId2 = setTimeout(() => ctrl2.abort(), 8000);
+      try {
+        const trResp = await fetch(jsonUrl, { credentials: "include", signal: ctrl2.signal });
+        if (!trResp.ok) return null;
+        const data = await trResp.json();
+        const events = Array.isArray(data && data.events) ? data.events : [];
+        const segments = [];
+        for (const ev of events) {
+          if (!ev || !Array.isArray(ev.segs)) continue;
+          const text = ev.segs.map((seg) => (seg && seg.utf8 ? seg.utf8 : "")).join("").replace(/\s+/g, " ").trim();
+          if (!text) continue;
+          segments.push({
+            text,
+            start: Math.max(0, Number(ev.tStartMs || 0) / 1000),
+          });
+        }
+        if (segments.length === 0) return null;
+        return {
+          language: chosen.languageCode || "unknown",
+          segments,
+        };
+      } finally {
+        clearTimeout(tId2);
+      }
+    } catch {
+      return null;
+    }
+  }
+
   function startYouTubeFrames(videoId, intervalSeconds) {
     stopYouTubeFrames();
     if (tornDown || !isContextValid() || !videoId) return;
-    const ms = Math.max(3, Number(intervalSeconds) || 15) * 1000;
+    const ms = Math.max(5, Number(intervalSeconds) || 60) * 1000;
     ytActiveVideoId = videoId;
 
     const tick = () => {
@@ -620,8 +818,7 @@
       });
     };
 
-    // Capture an initial frame promptly once playback is active, then every intervalSeconds
-    ytInitialTimerId = setTimeout(tick, 2000);
+    // Capture frames strictly on intervalSeconds to avoid duplicate bursts
     ytTimerId = setInterval(tick, ms);
   }
 
@@ -648,6 +845,148 @@
   // Fallback observer for pushState SPAs
   spaTimerId = setInterval(notifyIfUrlChanged, 1200);
 
+  // -------------------------------------------------------------------------
+  // Social Feed Video Play Capture (once per video when user clicks to play)
+  // -------------------------------------------------------------------------
+  const SOCIAL_HOSTS = new Set([
+    "facebook.com",
+    "instagram.com",
+    "x.com",
+    "twitter.com",
+    "linkedin.com",
+    "tiktok.com",
+    "reddit.com",
+    "threads.net",
+    "threads.com",
+  ]);
+  const capturedFeedVideos = new WeakSet();
+  let lastSocialClickAt = 0;
+
+  function isSocialPageHost() {
+    let host = (location.hostname || "").toLowerCase();
+    for (const p of ["www.", "m.", "web.", "mobile.", "old."]) {
+      if (host.startsWith(p)) {
+        host = host.slice(p.length);
+        break;
+      }
+    }
+    return SOCIAL_HOSTS.has(host);
+  }
+
+  function extractSocialCardInfo(video) {
+    const card =
+      video.closest(
+        'article, [role="article"], [data-pagelet^="FeedUnit"], [data-testid="tweet"], div.feed-shared-update-v2'
+      ) || video.parentElement;
+
+    let postUrl = "";
+    if (card) {
+      const link = card.querySelector(
+        'a[href*="/reel/"], a[href*="/watch"], a[href*="/videos/"], a[href*="/posts/"], a[href*="/permalink"], a[href*="/p/"], a[href*="/status/"], a[href*="/video/"]'
+      );
+      if (link && link.getAttribute("href")) {
+        try {
+          const u = new URL(link.getAttribute("href"), location.origin);
+          ["__cft__[0]", "__tn__", "fbclid", "utm_source", "utm_medium", "utm_campaign"].forEach((k) =>
+            u.searchParams.delete(k)
+          );
+          postUrl = u.toString();
+        } catch {
+          postUrl = "";
+        }
+      }
+    }
+
+    const rawCardText = card ? (card.innerText || card.textContent || "") : "";
+    const cleanCardText = rawCardText
+      .replace(/[ \t]+/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim()
+      .slice(0, 4000);
+
+    const posterHint = video.getAttribute("poster") || "";
+    const srcHint = video.currentSrc && !video.currentSrc.startsWith("blob:") ? video.currentSrc : "";
+    const videoKey =
+      postUrl ||
+      `${location.hostname}::${posterHint || srcHint || "blob"}::${cleanCardText.slice(0, 140)}`;
+
+    const firstLine = cleanCardText.split("\n").map((s) => s.trim()).find((s) => s.length >= 3) || "";
+    const title = firstLine ? `${firstLine.slice(0, 80)}` : (document.title || location.hostname);
+
+    return {
+      url: postUrl || location.href,
+      title,
+      text: cleanCardText,
+      videoKey,
+    };
+  }
+
+  function triggerSocialVideoCapture(video) {
+    if (tornDown || !isContextValid() || !video || !isSocialPageHost()) return;
+    if (capturedFeedVideos.has(video)) return;
+    if (video.paused || video.ended || video.readyState < 2) return;
+
+    const rect = video.getBoundingClientRect();
+    if (!rect || rect.width < 160 || rect.height < 120) return;
+
+    const startHref = location.href;
+    capturedFeedVideos.add(video);
+
+    setTimeout(() => {
+      if (tornDown || !isContextValid()) return;
+      // If clicking navigated to a dedicated post/reel URL, SPA_URL_CHANGED handles it
+      if (location.href !== startHref) return;
+      if (video.paused || video.ended) {
+        capturedFeedVideos.delete(video);
+        return;
+      }
+      const info = extractSocialCardInfo(video);
+      safeSendMessage({
+        type: "SOCIAL_FEED_VIDEO_PLAY",
+        url: info.url,
+        title: info.title,
+        text: info.text,
+        videoKey: info.videoKey,
+      });
+    }, 400);
+  }
+
+  function onSocialUserInteraction() {
+    if (!isSocialPageHost()) return;
+    lastSocialClickAt = Date.now();
+  }
+
+  function onSocialUserClick(event) {
+    if (!isSocialPageHost()) return;
+    lastSocialClickAt = Date.now();
+    const target = event.target;
+    if (!target || typeof target.closest !== "function") return;
+    const container =
+      target.closest('article, [role="article"], [data-pagelet^="FeedUnit"], [data-testid="tweet"], div.feed-shared-update-v2') ||
+      target.parentElement;
+    if (!container) return;
+    const video = target.tagName === "VIDEO" ? target : container.querySelector("video");
+    if (video && !capturedFeedVideos.has(video)) {
+      setTimeout(() => {
+        if (!video.paused && !video.ended) {
+          triggerSocialVideoCapture(video);
+        }
+      }, 450);
+    }
+  }
+
+  function onSocialVideoPlaying(event) {
+    if (!isSocialPageHost()) return;
+    const video = event.target;
+    if (!video || video.tagName !== "VIDEO") return;
+    if (Date.now() - lastSocialClickAt > 4500) return;
+    triggerSocialVideoCapture(video);
+  }
+
+  document.addEventListener("pointerdown", onSocialUserInteraction, true);
+  document.addEventListener("click", onSocialUserClick, true);
+  document.addEventListener("playing", onSocialVideoPlaying, true);
+
   function onRuntimeMessage(message, _sender, sendResponse) {
     if (tornDown || !isContextValid()) {
       teardown();
@@ -662,16 +1001,35 @@
 
     if (message.type === "GET_YOUTUBE_META") {
       const vid = getYouTubeVideoId(location.href);
-      sendResponse({
-        videoId: vid,
-        title: getYouTubeTitle(),
-        url: location.href,
-      });
-      return false;
+      const title = getYouTubeTitle();
+      const url = location.href;
+      extractYouTubeTranscript(vid)
+        .then((transcript) => {
+          sendResponse({
+            videoId: vid,
+            title,
+            url,
+            transcript_segments: transcript ? transcript.segments : null,
+            transcript_language: transcript ? transcript.language : null,
+          });
+        })
+        .catch(() => {
+          sendResponse({ videoId: vid, title, url });
+        });
+      return true;
     }
 
     if (message.type === "START_YOUTUBE_FRAMES") {
       startYouTubeFrames(message.videoId, message.intervalSeconds);
+      if (message.enableLiveCaptions) {
+        startYouTubeLiveCaptions(message.videoId);
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === "START_YOUTUBE_LIVE_CAPTIONS") {
+      startYouTubeLiveCaptions(message.videoId);
       sendResponse({ ok: true });
       return false;
     }

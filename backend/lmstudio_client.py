@@ -541,16 +541,27 @@ async def describe_frame_vlm(
     *,
     fast_mode: bool = True,
 ) -> str | None:
-    """Use an OpenAI-compatible VLM endpoint in LM Studio to describe a video frame."""
+    """Use an OpenAI-compatible VLM endpoint to describe a YouTube video frame in structured French."""
     mins, secs = divmod(max(0, int(timestamp_sec)), 60)
     prompt = (
-        f"Réponds uniquement en français. Décris de façon concise et factuelle (2 à 3 phrases) "
-        f"ce qui est visible sur cette capture de la vidéo YouTube « {title} » à {mins:02d}:{secs:02d}. "
-        f"Cite tout texte, code, schéma ou sujet important visible à l'écran."
+        "Réponds uniquement en français, sans phrase d'introduction ni bloc Markdown, "
+        "en respectant EXACTEMENT ce format :\n\n"
+        "[Synthèse structurée]\n"
+        "• Sujet / Titre : <sujet ou titre court de l'instant visible>\n"
+        "• Description : <1 à 2 phrases précises sur ce qui est affiché à l'écran>\n"
+        "• Contexte & Mots-clés : <4 à 8 mots-clés pertinents : thème, interface, texte, code>\n\n"
+        "[Description visuelle] :\n"
+        "Contexte de l'image : <2 à 3 phrases détaillant la scène, les éléments visuels principaux, "
+        "les couleurs et tout texte ou schéma lisible>\n\n"
+        f"Vidéo YouTube : « {title} » à {mins:02d}:{secs:02d}."
     )
-    return await _describe_image_with_prompt(
+    out = await _describe_image_with_prompt(
         base_url, image_b64, prompt, model, fast_mode=fast_mode
     )
+    if not out:
+        return None
+    cleaned = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", out.strip()).strip()
+    return cleaned or None
 
 
 async def describe_web_image_vlm(

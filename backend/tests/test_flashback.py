@@ -218,7 +218,7 @@ def test_youtube_transcript_and_frames_fallback(client):
         )
         assert resp2.status_code == 200
         assert resp2.json()["mode"] == "frames"
-        assert resp2.json()["interval_seconds"] == 15
+        assert resp2.json()["interval_seconds"] == 60
 
     # Frame capture with VLM enabled
     test_client.post("/api/settings", json={"vlm_enabled": True, "vlm_model": "qwen2-vl"})
@@ -2049,6 +2049,318 @@ def test_structured_vlm_image_analysis_format_and_no_duplicate_tag(client):
     assert detail["full_text"].count("[Description visuelle]") == 1
     assert "[Synthèse structurée]" in detail["full_text"]
     assert "Contexte de l'image :" in detail["full_text"]
+
+
+def test_youtube_browser_transcript_error_no_spam_and_structured_frame_vlm(client):
+    test_client, _storage = client
+    import asyncio
+    import lmstudio_client
+
+    img_b64 = _make_sample_jpeg_b64(640, 360)
+    vec = np.ones(4, dtype=np.float32)
+
+    # 1. Browser-extracted transcript_segments bypasses Python API and indexes directly
+    with (
+        patch("main.fetch_and_chunk_transcript") as mock_fetch,
+        patch("main.get_embeddings", new=AsyncMock(return_value=[vec, vec])),
+    ):
+        resp = test_client.post(
+            "/api/youtube/check",
+            json={
+                "video_id": "browserVid1",
+                "title": "Video With Browser Subs",
+                "url": "https://www.youtube.com/watch?v=browserVid1",
+                "image_base64": img_b64,
+                "transcript_language": "fr",
+                "transcript_segments": [
+                    {"text": "Bonjour et bienvenue", "start": 0.0},
+                    {"text": "Suite apres 45 secondes", "start": 48.0},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["mode"] == "transcript"
+        assert body["chunks_count"] == 2
+        mock_fetch.assert_not_called()
+
+    # 2. A youtube_frame for a video that already has a transcript is ignored
+    frame_resp = test_client.post(
+        "/api/capture",
+        json={
+            "source_type": "youtube_frame",
+            "video_id": "browserVid1",
+            "title": "Video With Browser Subs",
+            "url": "https://www.youtube.com/watch?v=browserVid1&t=15s",
+            "timestamp_sec": 15,
+            "image_base64": img_b64,
+        },
+    )
+    assert frame_resp.status_code == 200
+    assert frame_resp.json()["status"] == "transcript_exists"
+
+    # 3. Transient fetch error returns mode='error' instead of spamming mode='frames'
+    with (
+        patch("main.fetch_and_chunk_transcript", return_value=None),
+        patch("main.get_last_transcript_status", return_value="error"),
+        patch("main.get_last_transcript_error", return_value="RequestBlocked: 429"),
+    ):
+        err_resp = test_client.post(
+            "/api/youtube/check",
+            json={
+                "video_id": "blockedVid1",
+                "title": "Rate Limited Video",
+                "url": "https://www.youtube.com/watch?v=blockedVid1",
+            },
+        )
+        assert err_resp.status_code == 200
+        assert err_resp.json()["mode"] == "error"
+        assert "RequestBlocked" in err_resp.json()["reason"]
+
+    # 4. describe_frame_vlm uses the structured format
+    captured = []
+
+    async def fake_chat(_url, messages, _model, **_kwargs):
+        for part in messages[0]["content"]:
+            if part.get("type") == "text":
+                captured.append(part["text"])
+        return "[Synthèse structurée]\n• Sujet / Titre : Demo\n\n[Description visuelle] :\nContexte de l'image : Test."
+
+    with patch("lmstudio_client.chat_completion", side_effect=fake_chat):
+        out = asyncio.run(
+            lmstudio_client.describe_frame_vlm(
+                "http://127.0.0.1:1234", img_b64, "Demo", 90, "LFM3-VL-2B"
+            )
+        )
+    assert out is not None
+    assert "[Synthèse structurée]" in captured[0]
+    assert "[Description visuelle] :" in captured[0]
+    assert "Contexte de l'image :" in captured[0]
+
+
+def test_youtube_single_card_merging_caption_append_and_dedup(client):
+    test_client, _storage = client
+    import main
+
+    img1 = _make_sample_jpeg_b64(640, 360)
+    img2 = _make_sample_jpeg_b64(640, 361)
+    vec = np.ones(4, dtype=np.float32)
+
+    test_client.post("/api/settings", json={"vlm_enabled": True, "vlm_model": "LFM3-VL-2B"})
+
+    # 1. Two frames from the same video_id must stay in ONE single card
+    with (
+        patch("main.describe_frame_vlm", new=AsyncMock(side_effect=["Première scène.", "Deuxième scène."])),
+        patch("main.get_single_embedding", new=AsyncMock(return_value=vec)),
+    ):
+        r1 = test_client.post(
+            "/api/capture",
+            json={
+                "source_type": "youtube_frame",
+                "video_id": "QZG6gpy7ZKA",
+                "title": "Olares RTX 5090",
+                "url": "https://www.youtube.com/watch?v=QZG6gpy7ZKA&t=15s",
+                "timestamp_sec": 15,
+                "image_base64": img1,
+            },
+        )
+        r2 = test_client.post(
+            "/api/capture",
+            json={
+                "source_type": "youtube_frame",
+                "video_id": "QZG6gpy7ZKA",
+                "title": "Olares RTX 5090",
+                "url": "https://www.youtube.com/watch?v=QZG6gpy7ZKA&t=30s",
+                "timestamp_sec": 30,
+                "image_base64": img2,
+            },
+        )
+    assert r1.status_code == 200 and r2.status_code == 200
+    cap_id = r1.json()["capture_id"]
+    assert r2.json()["capture_id"] == cap_id
+
+    # 2. Live DOM captions append into the SAME card
+    with patch("main.get_single_embedding", new=AsyncMock(return_value=vec)):
+        cap_app = test_client.post(
+            "/api/youtube/caption-append",
+            json={
+                "video_id": "QZG6gpy7ZKA",
+                "title": "Olares RTX 5090",
+                "segments": [{"text": "Voici le cloud IA local.", "start": 45.0}],
+            },
+        )
+    assert cap_app.status_code == 200
+    assert cap_app.json()["capture_id"] == cap_id
+    assert cap_app.json()["added_chunks"] == 1
+
+    detail = test_client.get(f"/api/captures/{cap_id}").json()
+    assert "Première scène." in detail["full_text"]
+    assert "Deuxième scène." in detail["full_text"]
+    assert "Voici le cloud IA local." in detail["full_text"]
+
+    # 3. Legacy duplicate rows for the same video_id are merged by /api/youtube/dedup
+    state = main.get_state()
+    state.db.insert_capture_with_chunks(
+        source_type="youtube_frame",
+        url="https://www.youtube.com/watch?v=legacyDup99&t=10s",
+        title="Legacy Video",
+        full_text="Scene A",
+        chunks_data=[{"chunk_text": "Scene A", "start_time": 10, "deep_link": "https://www.youtube.com/watch?v=legacyDup99&t=10s", "embedding": vec}],
+        video_id="legacyDup99",
+        timestamp_sec=10,
+        content_hash="hash_a",
+        embedding_model="nomic",
+    )
+    state.db.insert_capture_with_chunks(
+        source_type="youtube_frame",
+        url="https://www.youtube.com/watch?v=legacyDup99&t=25s",
+        title="Legacy Video",
+        full_text="Scene B",
+        chunks_data=[{"chunk_text": "Scene B", "start_time": 25, "deep_link": "https://www.youtube.com/watch?v=legacyDup99&t=25s", "embedding": vec}],
+        video_id="legacyDup99",
+        timestamp_sec=25,
+        content_hash="hash_b",
+        embedding_model="nomic",
+    )
+
+    dedup_resp = test_client.post("/api/youtube/dedup")
+    assert dedup_resp.status_code == 200
+    assert dedup_resp.json()["merged_videos"] == 1
+    assert dedup_resp.json()["removed_captures"] == 1
+
+    search_resp = test_client.post("/api/search", json={"query": "Legacy Video", "type_filter": "youtube"})
+    legacy_cards = [r for r in search_resp.json()["results"] if "Legacy Video" in r["title"]]
+    assert len(legacy_cards) == 1
+
+
+def test_social_feed_single_capture_click_through_and_dedup(client):
+    test_client, _storage = client
+    import main
+
+    vec = np.ones(4, dtype=np.float32)
+
+    # 1. Social feed captured once even if scroll text changes
+    with patch("main.get_embeddings", new=AsyncMock(return_value=[vec])):
+        f1 = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://www.facebook.com/?sk=h_chr",
+                "title": "Facebook",
+                "text": "Fil d'actualité initial avec publication A et publication B.",
+            },
+        )
+        f2 = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://www.facebook.com/",
+                "title": "Facebook",
+                "text": "Fil d'actualité scrollé plus bas avec publication C et publication D.",
+            },
+        )
+    assert f1.status_code == 200 and f2.status_code == 200
+    assert f1.json()["status"] == "stored"
+    assert f2.json()["status"] == "duplicate"
+    assert f2.json()["capture_id"] == f1.json()["capture_id"]
+
+    # 2. Clicking on a specific post/reel creates a new dedicated capture
+    with patch("main.get_embeddings", new=AsyncMock(return_value=[vec])):
+        post_resp = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://www.facebook.com/reel/987654321",
+                "title": "Reel Tech",
+                "text": "Vidéo expliquant Flashback en détail.",
+                "is_video_page": True,
+            },
+        )
+    assert post_resp.status_code == 200
+    assert post_resp.json()["status"] == "stored"
+    assert post_resp.json()["capture_id"] != f1.json()["capture_id"]
+
+    # 3. Legacy duplicate feed captures are cleaned up without touching clicked reels/posts
+    state = main.get_state()
+    state.db.insert_capture_with_chunks(
+        source_type="web",
+        url="https://www.instagram.com/",
+        title="Instagram Feed 1",
+        full_text="Feed 1",
+        chunks_data=[{"chunk_text": "Feed 1", "deep_link": "https://www.instagram.com/", "embedding": vec}],
+        content_hash="ig_feed_1",
+        embedding_model="nomic",
+    )
+    state.db.insert_capture_with_chunks(
+        source_type="web",
+        url="https://www.instagram.com/",
+        title="Instagram Feed 2",
+        full_text="Feed 2",
+        chunks_data=[{"chunk_text": "Feed 2", "deep_link": "https://www.instagram.com/", "embedding": vec}],
+        content_hash="ig_feed_2",
+        embedding_model="nomic",
+    )
+    dedup = test_client.post("/api/dedup")
+    assert dedup.status_code == 200
+    assert dedup.json()["removed_feed_captures"] >= 1
+
+    # 4. Web / social post duplicate canonical_url captures are also merged by /api/dedup
+    state.db.insert_capture_with_chunks(
+        source_type="web",
+        url="https://github.com/chemce/Flashback",
+        title="Flashback Repo",
+        full_text="Old text",
+        chunks_data=[{"chunk_text": "Old text", "deep_link": "https://github.com/chemce/Flashback", "embedding": vec}],
+        content_hash="gh_old",
+        embedding_model="nomic",
+    )
+    state.db.insert_capture_with_chunks(
+        source_type="web",
+        url="https://github.com/chemce/Flashback",
+        title="Flashback Repo",
+        full_text="Newer and richer text description",
+        chunks_data=[{"chunk_text": "Newer and richer text description", "deep_link": "https://github.com/chemce/Flashback", "embedding": vec}],
+        content_hash="gh_new",
+        embedding_model="nomic",
+    )
+    dedup2 = test_client.post("/api/dedup")
+    assert dedup2.status_code == 200
+    assert dedup2.json()["removed_web_captures"] >= 1
+    assert dedup2.json()["total_removed"] >= 1
+
+    # 5. Playing a video inside a social feed (video_key) captures ONCE and is kept by /api/dedup
+    with patch("main.get_embeddings", new=AsyncMock(return_value=[vec])):
+        v1 = test_client.post(
+            "/api/capture",
+            json={
+                "source_type": "video",
+                "url": "https://www.facebook.com/",
+                "title": "Vidéo du fil Facebook",
+                "text": "Post vidéo intéressant dans le fil",
+                "is_video_page": True,
+                "video_key": "facebook.com::vid_abc_123",
+            },
+        )
+        v2 = test_client.post(
+            "/api/capture",
+            json={
+                "source_type": "video",
+                "url": "https://www.facebook.com/",
+                "title": "Vidéo du fil Facebook",
+                "text": "Post vidéo intéressant dans le fil",
+                "is_video_page": True,
+                "video_key": "facebook.com::vid_abc_123",
+            },
+        )
+    assert v1.status_code == 200 and v2.status_code == 200
+    assert v1.json()["status"] == "stored"
+    assert v2.json()["status"] == "duplicate"
+    assert v2.json()["capture_id"] == v1.json()["capture_id"]
+    assert v1.json()["capture_id"] != f1.json()["capture_id"]
+
+    dedup3 = test_client.post("/api/dedup")
+    assert dedup3.status_code == 200
+    assert test_client.get(f"/api/captures/{v1.json()['capture_id']}").status_code == 200
+
+
+
 
 
 

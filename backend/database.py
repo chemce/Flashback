@@ -81,7 +81,7 @@ class FlashbackConfig(BaseModel):
     fast_ai_mode: bool = True
     ai_structuring_enabled: bool = False
     excluded_domains: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_DOMAINS))
-    youtube_interval_seconds: int = Field(default=15, ge=3, le=300)
+    youtube_interval_seconds: int = Field(default=60, ge=3, le=300)
     retention_days: int = Field(default=90, ge=0, le=3650)
     capture_paused: bool = False
 
@@ -156,6 +156,59 @@ def extract_domain(url: str) -> str:
         return host[4:] if host.startswith("www.") else host
     except Exception:
         return ""
+
+
+def get_social_feed_key(url: str) -> str | None:
+    """Return a canonical key if URL is a social media news/home feed (not a specific post/video/profile)."""
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        for prefix in ("www.", "m.", "web.", "mobile.", "old."):
+            if host.startswith(prefix):
+                host = host[len(prefix) :]
+                break
+        path = re.sub(r"/+$", "", parsed.path or "/") or "/"
+        query_lower = (parsed.query or "").lower()
+
+        if host == "facebook.com":
+            if path == "/watch" and ("v=" in query_lower):
+                return None
+            if path in {"/", "/home.php", "/watch", "/reels", "/friends", "/bookmarks", "/notifications"}:
+                return f"{host}::{path}"
+            return None
+
+        if host == "instagram.com":
+            if path in {"/", "/explore", "/reels"}:
+                return f"{host}::{path}"
+            return None
+
+        if host in {"x.com", "twitter.com"}:
+            if path in {"/", "/home", "/explore", "/following", "/notifications"}:
+                return f"x.com::{path}"
+            return None
+
+        if host == "linkedin.com":
+            if path in {"/", "/feed"}:
+                return f"{host}::{path}"
+            return None
+
+        if host == "tiktok.com":
+            if path in {"/", "/foryou", "/following", "/explore"}:
+                return f"{host}::{path}"
+            return None
+
+        if host == "reddit.com":
+            if path in {"/", "/best", "/hot", "/new", "/top", "/r/popular", "/r/all"}:
+                return f"{host}::{path}"
+            return None
+
+        if host in {"threads.net", "threads.com"}:
+            if path in {"/", "/for_you", "/following"}:
+                return f"threads.net::{path}"
+            return None
+    except Exception:
+        return None
+    return None
 
 
 def compute_content_hash(url: str, text: str) -> str:
@@ -981,6 +1034,8 @@ class FlashbackDB:
                         (",".join(new_tags[:4]), row_id),
                     )
             self._conn.commit()
+        self.merge_youtube_frame_duplicates()
+        self.merge_social_feed_duplicates()
 
     def save_thumbnail(self, capture_id: int, image_b64: str | None) -> str | None:
         """Decode base64 image, resize <=640px wide, save compressed JPEG."""
@@ -1141,6 +1196,452 @@ class FlashbackDB:
                 )
             self._conn.commit()
             self._invalidate_vec_cache()
+
+    def append_youtube_chunk(
+        self,
+        *,
+        video_id: str,
+        title: str,
+        chunk_text: str,
+        start_time: int,
+        deep_link: str,
+        embedding: np.ndarray | None,
+        embedding_model: str | None,
+        image_b64: str | None = None,
+        vlm_used: bool = False,
+        source_type: str = "youtube_frame",
+    ) -> dict[str, Any]:
+        """Store a YouTube frame or live-caption segment inside a single card per video_id."""
+        ts = max(0, int(start_time or 0))
+        mins, secs = divmod(ts, 60)
+        clean_chunk = (chunk_text or "").strip()
+        if not clean_chunk:
+            clean_chunk = f"Capture vidéo YouTube « {title} » à {mins:02d}:{secs:02d}."
+        formatted_block = f"[{mins:02d}:{secs:02d}] {clean_chunk}"
+        canonical_yt_url = f"https://www.youtube.com/watch?v={video_id}"
+
+        with self._lock:
+            existing = self._conn.execute(
+                """
+                SELECT id, source_type, url, domain, title, full_text, text_path, image_path, vlm_status
+                FROM captures
+                WHERE video_id = ? AND source_type IN ('youtube_frame', 'youtube_transcript')
+                ORDER BY CASE WHEN source_type = 'youtube_transcript' THEN 0 ELSE 1 END, id ASC
+                LIMIT 1
+                """,
+                (video_id,),
+            ).fetchone()
+
+            if existing is not None:
+                cap_id = int(existing["id"])
+                dup_chunk = self._conn.execute(
+                    "SELECT id FROM chunks WHERE capture_id = ? AND chunk_text = ? LIMIT 1",
+                    (cap_id, clean_chunk),
+                ).fetchone()
+                if dup_chunk is not None:
+                    return {"capture_id": cap_id, "deduped": True, "chunk_ids": []}
+
+                next_row = self._conn.execute(
+                    "SELECT COALESCE(MAX(chunk_index), -1) + 1 AS next_idx FROM chunks WHERE capture_id = ?",
+                    (cap_id,),
+                ).fetchone()
+                next_idx = int(next_row["next_idx"]) if next_row else 0
+
+                emb_blob = embedding.astype(np.float32).tobytes() if embedding is not None else None
+                emb_dim = int(embedding.shape[0]) if embedding is not None else None
+                emb_model_used = embedding_model if embedding is not None else None
+                pending = 0 if embedding is not None else 1
+
+                cur = self._conn.cursor()
+                cur.execute(
+                    """
+                    INSERT INTO chunks (
+                        capture_id, chunk_index, chunk_text, start_time, deep_link,
+                        embedding, embedding_model, embedding_dim, pending_embedding
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cap_id,
+                        next_idx,
+                        clean_chunk,
+                        ts,
+                        deep_link,
+                        emb_blob,
+                        emb_model_used,
+                        emb_dim,
+                        pending,
+                    ),
+                )
+                chunk_id = int(cur.lastrowid)
+                if self._fts_enabled:
+                    cur.execute(
+                        "INSERT INTO chunks_fts (chunk_id, capture_id, title, domain, chunk_text) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            chunk_id,
+                            cap_id,
+                            existing["title"] or title or video_id,
+                            existing["domain"] or "youtube.com",
+                            clean_chunk,
+                        ),
+                    )
+
+                prev_full = (existing["full_text"] or "").strip()
+                new_full = f"{prev_full}\n\n{formatted_block}".strip() if prev_full else formatted_block
+                text_filename = existing["text_path"] or f"cap_{cap_id}.txt"
+                self.save_text_file(text_filename, new_full)
+
+                image_filename = existing["image_path"]
+                if not image_filename and image_b64:
+                    image_filename = self.save_thumbnail(cap_id, image_b64)
+
+                now_dt = datetime.now(timezone.utc)
+                new_vlm_status = 1 if (vlm_used or int(existing["vlm_status"] or 0) == 1) else int(existing["vlm_status"] or 0)
+                cur.execute(
+                    """
+                    UPDATE captures
+                    SET full_text = ?, text_path = ?, image_path = ?,
+                        created_at = ?, created_epoch = ?, vlm_status = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_full,
+                        text_filename,
+                        image_filename,
+                        now_dt.isoformat(),
+                        now_dt.timestamp(),
+                        new_vlm_status,
+                        cap_id,
+                    ),
+                )
+                self._conn.commit()
+                self._invalidate_vec_cache()
+                return {"capture_id": cap_id, "deduped": False, "chunk_ids": [chunk_id]}
+
+        return self.insert_capture_with_chunks(
+            source_type=source_type,
+            url=canonical_yt_url,
+            title=title or f"YouTube ({video_id})",
+            full_text=formatted_block,
+            chunks_data=[
+                {
+                    "chunk_text": clean_chunk,
+                    "start_time": ts,
+                    "deep_link": deep_link,
+                    "embedding": embedding,
+                }
+            ],
+            video_id=video_id,
+            timestamp_sec=ts,
+            content_hash=hashlib.sha256(f"yt_single::{video_id}".encode()).hexdigest(),
+            image_b64=image_b64,
+            embedding_model=embedding_model,
+            vlm_status=1 if vlm_used else 0,
+        )
+
+    def merge_youtube_frame_duplicates(self) -> dict[str, int]:
+        """Merge multiple YouTube captures sharing the same video_id into one card."""
+        merged_videos = 0
+        removed_captures = 0
+        with self._lock:
+            dup_vids = self._conn.execute(
+                """
+                SELECT video_id
+                FROM captures
+                WHERE video_id IS NOT NULL AND video_id != ''
+                  AND source_type IN ('youtube_frame', 'youtube_transcript')
+                GROUP BY video_id
+                HAVING COUNT(*) > 1
+                """
+            ).fetchall()
+
+            if not dup_vids:
+                return {"merged_videos": 0, "removed_captures": 0}
+
+            cur = self._conn.cursor()
+            for vrow in dup_vids:
+                vid = str(vrow["video_id"])
+                rows = cur.execute(
+                    """
+                    SELECT id, source_type, url, domain, title, full_text, text_path, image_path,
+                           created_at, created_epoch, vlm_status
+                    FROM captures
+                    WHERE video_id = ? AND source_type IN ('youtube_frame', 'youtube_transcript')
+                    ORDER BY CASE WHEN source_type = 'youtube_transcript' THEN 0 ELSE 1 END, id ASC
+                    """,
+                    (vid,),
+                ).fetchall()
+                if len(rows) < 2:
+                    continue
+
+                primary = rows[0]
+                primary_id = int(primary["id"])
+                others = rows[1:]
+
+                newest = max(rows, key=lambda r: float(r["created_epoch"] or 0.0))
+                kept_image = primary["image_path"]
+                if not kept_image:
+                    for r in others:
+                        if r["image_path"] and (self.images_dir / str(r["image_path"])).is_file():
+                            kept_image = r["image_path"]
+                            break
+
+                existing_chunks = cur.execute(
+                    "SELECT chunk_text, chunk_index FROM chunks WHERE capture_id = ?",
+                    (primary_id,),
+                ).fetchall()
+                seen_texts = {str(c["chunk_text"]).strip() for c in existing_chunks}
+                next_idx = max((int(c["chunk_index"]) for c in existing_chunks), default=-1) + 1
+
+                extra_lines: list[str] = []
+                any_vlm = int(primary["vlm_status"] or 0) == 1
+
+                for r in others:
+                    other_id = int(r["id"])
+                    if int(r["vlm_status"] or 0) == 1:
+                        any_vlm = True
+                    other_chunks = cur.execute(
+                        "SELECT id, chunk_text, start_time FROM chunks WHERE capture_id = ? ORDER BY start_time ASC, id ASC",
+                        (other_id,),
+                    ).fetchall()
+                    for ch in other_chunks:
+                        ch_id = int(ch["id"])
+                        ch_text = str(ch["chunk_text"] or "").strip()
+                        if ch_text and ch_text not in seen_texts:
+                            seen_texts.add(ch_text)
+                            cur.execute(
+                                "UPDATE chunks SET capture_id = ?, chunk_index = ? WHERE id = ?",
+                                (primary_id, next_idx, ch_id),
+                            )
+                            if self._fts_enabled:
+                                cur.execute(
+                                    "UPDATE chunks_fts SET capture_id = ? WHERE chunk_id = ?",
+                                    (primary_id, ch_id),
+                                )
+                            next_idx += 1
+                            st = int(ch["start_time"] or 0)
+                            mins, secs = divmod(max(0, st), 60)
+                            extra_lines.append(f"[{mins:02d}:{secs:02d}] {ch_text}")
+                        else:
+                            cur.execute("DELETE FROM chunks WHERE id = ?", (ch_id,))
+                            if self._fts_enabled:
+                                cur.execute("DELETE FROM chunks_fts WHERE chunk_id = ?", (ch_id,))
+
+                    if r["text_path"] and r["text_path"] != primary["text_path"]:
+                        tp = self.text_dir / str(r["text_path"])
+                        if tp.is_file():
+                            try:
+                                tp.unlink()
+                            except OSError:
+                                pass
+                    if r["image_path"] and r["image_path"] != kept_image:
+                        ip = self.images_dir / str(r["image_path"])
+                        if ip.is_file():
+                            try:
+                                ip.unlink()
+                            except OSError:
+                                pass
+                    cur.execute("DELETE FROM captures WHERE id = ?", (other_id,))
+                    removed_captures += 1
+
+                base_full = (primary["full_text"] or "").strip()
+                if extra_lines:
+                    merged_full = f"{base_full}\n\n" + "\n\n".join(extra_lines) if base_full else "\n\n".join(extra_lines)
+                else:
+                    merged_full = base_full
+
+                text_filename = primary["text_path"] or f"cap_{primary_id}.txt"
+                self.save_text_file(text_filename, merged_full)
+                canonical_yt_url = (
+                    f"https://www.youtube.com/watch?v={vid}"
+                    if primary["source_type"] == "youtube_frame"
+                    else primary["url"]
+                )
+                cur.execute(
+                    """
+                    UPDATE captures
+                    SET url = ?, canonical_url = ?, full_text = ?, text_path = ?, image_path = ?,
+                        created_at = ?, created_epoch = ?, vlm_status = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        canonical_yt_url,
+                        canonicalize_url(canonical_yt_url),
+                        merged_full,
+                        text_filename,
+                        kept_image,
+                        newest["created_at"],
+                        float(newest["created_epoch"] or 0.0),
+                        1 if any_vlm else 0,
+                        primary_id,
+                    ),
+                )
+                merged_videos += 1
+
+            self._conn.commit()
+            if merged_videos > 0:
+                self._invalidate_vec_cache()
+        return {"merged_videos": merged_videos, "removed_captures": removed_captures}
+
+    def merge_social_feed_duplicates(self) -> dict[str, int]:
+        """Keep only the newest capture per social media feed URL while preserving clicked posts/videos."""
+        removed_captures = 0
+        merged_feeds = 0
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, url, text_path, image_path, created_epoch
+                FROM captures
+                WHERE source_type = 'web'
+                ORDER BY created_epoch DESC, id DESC
+                """
+            ).fetchall()
+
+            groups: dict[str, list[Any]] = {}
+            for r in rows:
+                fk = get_social_feed_key(str(r["url"] or ""))
+                if fk:
+                    groups.setdefault(fk, []).append(r)
+
+            cur = self._conn.cursor()
+            for fk, items in groups.items():
+                if len(items) < 2:
+                    continue
+                kept = items[0]
+                merged_feeds += 1
+                for dup in items[1:]:
+                    dup_id = int(dup["id"])
+                    if self._fts_enabled:
+                        cur.execute("DELETE FROM chunks_fts WHERE capture_id = ?", (dup_id,))
+                    if dup["text_path"] and dup["text_path"] != kept["text_path"]:
+                        (self.text_dir / str(dup["text_path"])).unlink(missing_ok=True)
+                    if dup["image_path"] and dup["image_path"] != kept["image_path"]:
+                        (self.images_dir / str(dup["image_path"])).unlink(missing_ok=True)
+                    cur.execute("DELETE FROM captures WHERE id = ?", (dup_id,))
+                    removed_captures += 1
+
+            if removed_captures > 0:
+                self._conn.commit()
+                self._invalidate_vec_cache()
+
+        return {"merged_feeds": merged_feeds, "removed_feed_captures": removed_captures}
+
+    def merge_web_and_content_duplicates(self) -> dict[str, int]:
+        """Deduplicate identical web/video/pdf captures by canonical_url and content_hash."""
+        merged_groups = 0
+        removed_captures = 0
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, source_type, url, canonical_url, content_hash, full_text,
+                       text_path, image_path, created_at, created_epoch, vlm_status
+                FROM captures
+                WHERE source_type NOT IN ('youtube_frame', 'youtube_transcript')
+                ORDER BY created_epoch DESC, id DESC
+                """
+            ).fetchall()
+
+            groups_by_url: dict[str, list[Any]] = {}
+            for r in rows:
+                c_url = str(r["canonical_url"] or "").strip()
+                if c_url:
+                    groups_by_url.setdefault(c_url, []).append(r)
+
+            cur = self._conn.cursor()
+            deleted_ids: set[int] = set()
+
+            def _dedup_group(items: list[Any]) -> None:
+                nonlocal merged_groups, removed_captures
+                active = [x for x in items if int(x["id"]) not in deleted_ids]
+                if len(active) < 2:
+                    return
+
+                newest = max(active, key=lambda x: (float(x["created_epoch"] or 0.0), int(x["id"])))
+                kept = max(
+                    active,
+                    key=lambda x: (
+                        1 if (int(x["vlm_status"] or 0) == 1 or "[Description visuelle]" in (x["full_text"] or "")) else 0,
+                        1 if (x["image_path"] and (self.images_dir / str(x["image_path"])).is_file()) else 0,
+                        len(x["full_text"] or ""),
+                        float(x["created_epoch"] or 0.0),
+                        int(x["id"]),
+                    ),
+                )
+                kept_id = int(kept["id"])
+                kept_image = kept["image_path"]
+                if not kept_image or not (self.images_dir / str(kept_image)).is_file():
+                    for cand in active:
+                        ip = cand["image_path"]
+                        if ip and (self.images_dir / str(ip)).is_file():
+                            kept_image = ip
+                            break
+
+                merged_groups += 1
+                for dup in active:
+                    dup_id = int(dup["id"])
+                    if dup_id == kept_id:
+                        continue
+                    if self._fts_enabled:
+                        cur.execute("DELETE FROM chunks_fts WHERE capture_id = ?", (dup_id,))
+                    if dup["text_path"] and dup["text_path"] != kept["text_path"]:
+                        (self.text_dir / str(dup["text_path"])).unlink(missing_ok=True)
+                    if dup["image_path"] and dup["image_path"] != kept_image:
+                        (self.images_dir / str(dup["image_path"])).unlink(missing_ok=True)
+                    cur.execute("DELETE FROM captures WHERE id = ?", (dup_id,))
+                    deleted_ids.add(dup_id)
+                    removed_captures += 1
+
+                cur.execute(
+                    "UPDATE captures SET image_path = ?, created_at = ?, created_epoch = ? WHERE id = ?",
+                    (
+                        kept_image,
+                        newest["created_at"],
+                        float(newest["created_epoch"] or 0.0),
+                        kept_id,
+                    ),
+                )
+
+            for items in groups_by_url.values():
+                if len(items) >= 2:
+                    _dedup_group(items)
+
+            # Second pass: exact content_hash duplicates across all remaining captures
+            groups_by_hash: dict[str, list[Any]] = {}
+            for r in rows:
+                if int(r["id"]) in deleted_ids:
+                    continue
+                ch = str(r["content_hash"] or "").strip()
+                if ch:
+                    groups_by_hash.setdefault(ch, []).append(r)
+
+            for items in groups_by_hash.values():
+                if len(items) >= 2:
+                    _dedup_group(items)
+
+            if removed_captures > 0:
+                self._conn.commit()
+                self._invalidate_vec_cache()
+
+        return {
+            "merged_web_groups": merged_groups,
+            "removed_web_captures": removed_captures,
+        }
+
+    def merge_all_duplicates(self) -> dict[str, int]:
+        """Merge duplicates across YouTube videos, social feeds, and identical web/content captures."""
+        yt_res = self.merge_youtube_frame_duplicates()
+        feed_res = self.merge_social_feed_duplicates()
+        web_res = self.merge_web_and_content_duplicates()
+        total_removed = (
+            yt_res["removed_captures"]
+            + feed_res["removed_feed_captures"]
+            + web_res["removed_web_captures"]
+        )
+        return {
+            **yt_res,
+            **feed_res,
+            **web_res,
+            "total_removed": total_removed,
+        }
 
     def has_youtube_transcript(self, video_id: str) -> int | None:
         with self._lock:

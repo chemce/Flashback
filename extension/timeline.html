@@ -596,7 +596,7 @@
             <div class="form-grid-2">
               <div class="form-row">
                 <label for="settingYtInterval">Intervalle captures YouTube sans sous-titres (s)</label>
-                <input id="settingYtInterval" type="number" min="5" max="120" value="15" />
+                <input id="settingYtInterval" type="number" min="5" max="300" value="60" />
               </div>
 
               <div class="form-row">
@@ -624,6 +624,9 @@
               </button>
               <button id="manualPurgeBtn" class="btn btn-ghost" type="button">
                 Purger les expirés
+              </button>
+              <button id="dedupYoutubeBtn" class="btn btn-ghost" type="button">
+                Fusionner doublons
               </button>
             </div>
 
