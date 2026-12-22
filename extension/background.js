@@ -391,7 +391,7 @@ async function handleYouTubeWatch(tab, videoId) {
           transcript_language: meta && meta.transcript_language ? meta.transcript_language : null,
         }),
       },
-      25000
+      60000
     );
 
     checkedYouTubeByTab.set(tab.id, videoId);

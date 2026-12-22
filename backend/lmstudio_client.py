@@ -114,6 +114,51 @@ async def list_models(base_url: str) -> dict[str, Any]:
     return result
 
 
+async def _post_embeddings_raw(
+    client: httpx.AsyncClient,
+    req_kw: dict[str, Any],
+    url: str,
+    model: str,
+    batch: list[str],
+) -> list[np.ndarray]:
+    resp = await client.post(
+        url,
+        json={"model": model, "input": batch},
+        **req_kw,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    items = sorted(payload.get("data", []), key=lambda x: x.get("index", 0))
+    if len(items) != len(batch):
+        raise LMStudioError(
+            f"Nombre de vecteurs inattendu ({len(items)} != {len(batch)})."
+        )
+    return [np.asarray(item["embedding"], dtype=np.float32) for item in items]
+
+
+async def _embed_single_with_400_fallback(
+    client: httpx.AsyncClient,
+    req_kw: dict[str, Any],
+    url: str,
+    model: str,
+    text: str,
+) -> np.ndarray:
+    """Retry a single oversized embedding input with progressive truncation on HTTP 400."""
+    candidate = text[:8000] if text else " "
+    for limit in (None, 4000, 2000, 1000, 500, 250):
+        trimmed = (candidate[:limit].strip() or " ") if limit is not None else candidate
+        if limit is not None and len(trimmed) >= len(candidate):
+            continue
+        try:
+            vecs = await _post_embeddings_raw(client, req_kw, url, model, [trimmed])
+            return vecs[0]
+        except httpx.HTTPStatusError as exc:
+            if exc.response is None or exc.response.status_code != 400 or limit == 250:
+                raise
+            candidate = trimmed
+    raise LMStudioError("Impossible de vectoriser ce texte après réduction.")
+
+
 async def get_embeddings(
     base_url: str,
     texts: list[str],
@@ -135,21 +180,19 @@ async def get_embeddings(
             req_kw = {"timeout": 45.0} if pooled else {}
             for i in range(0, len(texts), batch_size):
                 batch = [t[:8000] if t else " " for t in texts[i : i + batch_size]]
-                resp = await client.post(
-                    url,
-                    json={"model": model, "input": batch},
-                    **req_kw,
-                )
-                resp.raise_for_status()
-                payload = resp.json()
-                items = sorted(payload.get("data", []), key=lambda x: x.get("index", 0))
-                if len(items) != len(batch):
-                    raise LMStudioError(
-                        f"Nombre de vecteurs inattendu ({len(items)} != {len(batch)})."
+                try:
+                    vectors.extend(
+                        await _post_embeddings_raw(client, req_kw, url, model, batch)
                     )
-                for item in items:
-                    vec = np.asarray(item["embedding"], dtype=np.float32)
-                    vectors.append(vec)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response is None or exc.response.status_code != 400:
+                        raise
+                    for item_text in batch:
+                        vectors.append(
+                            await _embed_single_with_400_fallback(
+                                client, req_kw, url, model, item_text
+                            )
+                        )
         return vectors
     except LMStudioError:
         raise
@@ -532,6 +575,45 @@ async def _describe_image_with_prompt(
         return None
 
 
+def _clean_vlm_context_excerpt(context_text: str, max_chars: int = 900) -> str:
+    """Extract clean page/video text context without prior VLM/structuring blocks."""
+    raw = (context_text or "").strip()
+    if not raw:
+        return ""
+    for marker in ("[Description visuelle]", "[Synthèse structurée]"):
+        if raw.startswith(marker):
+            return ""
+    cut = raw
+    for marker in ("\n[Description visuelle]", "\n[Synthèse structurée]"):
+        idx = cut.find(marker)
+        if idx != -1:
+            cut = cut[:idx]
+    cleaned = re.sub(r"\s+", " ", cut).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[:max_chars].rsplit(" ", 1)[0].strip() or cleaned[:max_chars]
+
+
+def _sanitize_vlm_output(raw: str) -> str | None:
+    """Clean markdown fences and strip any accidentally echoed prompt tail lines."""
+    if not raw:
+        return None
+    cleaned = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", raw.strip()).strip()
+    if not cleaned:
+        return None
+    # Guard against small VLMs echoing prompt context blocks after Contexte de l'image
+    for stop_marker in (
+        "\nPage source :",
+        "\nTexte / description associée :",
+        "\nRègle essentielle :",
+        "\nVidéo YouTube :",
+    ):
+        idx = cleaned.find(stop_marker)
+        if idx > 0:
+            cleaned = cleaned[:idx].rstrip()
+    return cleaned or None
+
+
 async def describe_frame_vlm(
     base_url: str,
     image_b64: str,
@@ -544,24 +626,27 @@ async def describe_frame_vlm(
     """Use an OpenAI-compatible VLM endpoint to describe a YouTube video frame in structured French."""
     mins, secs = divmod(max(0, int(timestamp_sec)), 60)
     prompt = (
-        "Réponds uniquement en français, sans phrase d'introduction ni bloc Markdown, "
+        f"Vidéo YouTube : « {title} » à {mins:02d}:{secs:02d}.\n"
+        "Règle essentielle : identifie d'abord le domaine principal et la thématique centrale de la vidéo à partir "
+        "du titre et de l'image (par exemple « jeu vidéo » si la vidéo porte sur un jeu vidéo), pas uniquement des détails isolés.\n\n"
+        "Réponds uniquement en français, sans phrase d'introduction, sans bloc Markdown et sans répéter les lignes ci-dessus, "
         "en respectant EXACTEMENT ce format :\n\n"
         "[Synthèse structurée]\n"
-        "• Sujet / Titre : <sujet ou titre court de l'instant visible>\n"
-        "• Description : <1 à 2 phrases précises sur ce qui est affiché à l'écran>\n"
-        "• Contexte & Mots-clés : <4 à 8 mots-clés pertinents : thème, interface, texte, code>\n\n"
+        "• Sujet / Titre : <thématique centrale et sujet principal global de la vidéo, puis l'instant visible>\n"
+        "• Contexte global : <1 à 2 phrases précisant le domaine principal, le genre et le thème central de la vidéo "
+        "(ex. jeu vidéo FPS compétitif, histoire/lore de jeu vidéo, tutoriel informatique, vulgarisation scientifique, etc.)>\n"
+        "• Description : <1 à 2 phrases précises reliant ce qui est affiché à l'écran à la thématique centrale de la vidéo>\n"
+        "• Contexte & Mots-clés : <12 à 20 mots-clés et expressions riches, en commençant OBLIGATOIREMENT par le contexte global "
+        "et le domaine principal (ex. jeu vidéo, gaming, FPS, esport, lore, tutoriel, etc.), suivis du sujet central, "
+        "des thèmes, personnages, objets, interface et texte lisible>\n\n"
         "[Description visuelle] :\n"
-        "Contexte de l'image : <2 à 3 phrases détaillant la scène, les éléments visuels principaux, "
-        "les couleurs et tout texte ou schéma lisible>\n\n"
-        f"Vidéo YouTube : « {title} » à {mins:02d}:{secs:02d}."
+        "Contexte de l'image : <2 à 3 phrases détaillant la scène en la replaçant dans le contexte global de la vidéo, "
+        "les éléments visuels principaux, les couleurs et tout texte ou schéma lisible>"
     )
     out = await _describe_image_with_prompt(
         base_url, image_b64, prompt, model, fast_mode=fast_mode
     )
-    if not out:
-        return None
-    cleaned = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", out.strip()).strip()
-    return cleaned or None
+    return _sanitize_vlm_output(out or "")
 
 
 async def describe_web_image_vlm(
@@ -572,27 +657,40 @@ async def describe_web_image_vlm(
     model: str,
     *,
     fast_mode: bool = True,
+    context_text: str = "",
+    is_video: bool = False,
 ) -> str | None:
-    """Describe a web image or visual page in French using LM Studio VLM in a structured format."""
+    """Describe a web image or video capture in French using LM Studio VLM in a structured format."""
+    context_excerpt = _clean_vlm_context_excerpt(context_text)
+    kind_label = "de la vidéo" if is_video else "de la page ou de l'image"
+    context_block = (
+        f"Texte / description associée :\n{context_excerpt}\n"
+        if context_excerpt
+        else ""
+    )
     prompt = (
-        "Réponds uniquement en français, sans phrase d'introduction ni bloc Markdown, "
+        f"Page source : « {title} » ({url}).\n"
+        f"{context_block}"
+        "Règle essentielle : identifie d'abord le domaine principal et la thématique centrale à partir de l'image, "
+        "du titre et du texte associé (par exemple « jeu vidéo » si le contenu porte sur un jeu vidéo), pas uniquement des détails visuels isolés.\n\n"
+        "Réponds uniquement en français, sans phrase d'introduction, sans bloc Markdown et sans répéter le texte source ci-dessus, "
         "en respectant EXACTEMENT ce format :\n\n"
         "[Synthèse structurée]\n"
-        "• Sujet / Titre : <sujet ou titre court de l'image>\n"
-        "• Description : <1 à 2 phrases précises sur ce qui est visible sur l'image>\n"
-        "• Contexte & Mots-clés : <4 à 8 mots-clés pertinents : thème, objets, couleurs, texte lisible>\n\n"
+        f"• Sujet / Titre : <thématique centrale et sujet principal global {kind_label}>\n"
+        f"• Contexte global : <1 à 2 phrases précisant le domaine principal, la catégorie générale et le thème central "
+        f"{kind_label} (ex. jeu vidéo FPS, cinématique/lore gaming, tutoriel informatique, actualité tech, etc.)>\n"
+        f"• Description : <1 à 2 phrases précises reliant ce qui est visible sur l'image au thème central {kind_label}>\n"
+        "• Contexte & Mots-clés : <12 à 20 mots-clés et expressions riches, en commençant OBLIGATOIREMENT par le contexte global "
+        "et le domaine principal (ex. jeu vidéo, gaming, FPS, esport, lore, tutoriel, etc.), suivis de la thématique centrale, "
+        "du titre, des concepts, personnages, objets, couleurs et texte lisible>\n\n"
         "[Description visuelle] :\n"
-        "Contexte de l'image : <2 à 3 phrases détaillant la scène, les éléments visuels principaux, "
-        "les couleurs et tout texte visible>\n\n"
-        f"Page source : « {title} » ({url})."
+        f"Contexte de l'image : <2 à 3 phrases détaillant la scène en la replaçant dans le contexte global {kind_label}, "
+        "les éléments visuels principaux, les couleurs et tout texte visible>"
     )
     out = await _describe_image_with_prompt(
         base_url, image_b64, prompt, model, fast_mode=fast_mode
     )
-    if not out:
-        return None
-    cleaned = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", out.strip()).strip()
-    return cleaned or None
+    return _sanitize_vlm_output(out or "")
 
 
 async def expand_query_multilingual(
@@ -683,16 +781,23 @@ async def structure_page_text_llm(
     fast_mode: bool = True,
 ) -> str | None:
     """Optionally structure captured page text into title, description, and context using local LLM."""
-    excerpt = (text or "").strip()[:3500]
+    raw_text = (text or "").strip()
+    if len(raw_text) > 3500:
+        excerpt = f"{raw_text[:2700].rstrip()}\n...\n{raw_text[-700:].lstrip()}"
+    else:
+        excerpt = raw_text
     if not base_url or not model or len(excerpt) < 60:
         return None
     prompt = (
         f"Page : {title or url}\nURL : {url}\n\n"
         f"Texte extrait :\n{excerpt}\n\n"
-        "Extrais uniquement l'essentiel en français (sans inventer d'information), au format strict :\n"
-        "• Sujet / Titre : <1 phrase courte>\n"
-        "• Description : <1 à 2 phrases résumant le contenu réel>\n"
-        "• Contexte & Mots-clés : <3 à 6 mots-clés ou thèmes>"
+        "Extrais l'essentiel en français (sans inventer d'information et sans bloc Markdown), au format strict :\n"
+        "• Sujet / Titre : <1 phrase courte sur le sujet principal et la thématique centrale>\n"
+        "• Contexte global : <1 à 2 phrases situant le domaine principal et la thématique globale du contenu "
+        "(ex. jeu vidéo, développement logiciel, actualité, tutoriel, etc.)>\n"
+        "• Description : <1 à 2 phrases résumant le contenu réel en lien avec le thème central>\n"
+        "• Contexte & Mots-clés : <12 à 20 mots-clés et expressions riches, en commençant OBLIGATOIREMENT par le "
+        "contexte global et le domaine principal, suivis des thèmes, concepts, noms et outils clés>"
     )
     try:
         out = await chat_completion(
@@ -700,11 +805,13 @@ async def structure_page_text_llm(
             [{"role": "user", "content": prompt}],
             model,
             temperature=0.1,
-            max_tokens=900 if is_reasoning_model(model) else 260,
+            max_tokens=900 if is_reasoning_model(model) else 450,
             timeout=35.0,
             fast_mode=fast_mode,
         )
-        clean = (out or "").strip()
+        clean = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", (out or "").strip()).strip()
+        if clean.startswith("[Synthèse structurée]"):
+            clean = clean[len("[Synthèse structurée]") :].lstrip()
         return clean or None
     except LMStudioError:
         return None

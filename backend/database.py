@@ -351,6 +351,12 @@ _UI_NOISE_LINES = frozenset(
         "see translation", "hide translation", "see original", "rate this translation",
         "original audio", "like", "comment", "share", "send", "save", "reply", "more",
         "sponsored", "sponsorise", "sponsorisé", "publicite", "publicité", "suggestions",
+        "compte vérifié", "compte verifie", "verified account", "afficher plus",
+        "lire la suite", "read more", "shared with public", "shared with: public",
+        "laisser un commentaire", "écrire un commentaire", "ecrire un commentaire",
+        "écrire un commentaire...", "écrire un commentaire…",
+        "write a comment", "write a comment...", "write a comment…",
+        "toutes les réactions :", "all reactions:",
     }
 )
 
@@ -376,9 +382,17 @@ def clean_noise_text(raw_text: str) -> str:
         without_heading = re.sub(r"^#{1,4}\s+", "", line).strip()
         if not without_heading:
             continue
+        if re.fullmatch(r"[·•….\-|—\s]+", without_heading):
+            continue
         if re.fullmatch(r"[+]?\d+(?:[.,]\d+)?\s*[kKmMbB]?", without_heading):
             continue
-        if re.fullmatch(r"\d+\s*(j|h|m|min|s|sem|d|hr|hrs|w|mo|y)", without_heading, flags=re.IGNORECASE):
+        if re.fullmatch(
+            r"\d+(?:[.,]\d+)?\s*[kKmMbB]?\s*(?:commentaires?|partages?|vues?|réactions?|comments?|shares?|views?|reactions?|likes?)",
+            without_heading,
+            flags=re.IGNORECASE,
+        ):
+            continue
+        if re.fullmatch(r"\d+\s*(?:j|h|m|min|s|sem|d|hr|hrs|w|mo|y)\s*[·•]*", without_heading, flags=re.IGNORECASE):
             continue
         low = without_heading.lower()
         if low in _UI_NOISE_LINES:
@@ -537,13 +551,31 @@ def _extract_query_tokens(raw_query: str) -> list[str]:
     return (significant or unique)[:8]
 
 
+def _token_inflection_pattern(tok: str) -> str:
+    """Build a regex matching exact token or common French singular/plural (-s/-x) inflections."""
+    if len(tok) >= 4:
+        stem = tok[:-1] if tok.endswith(("s", "x")) else tok
+        if len(stem) >= 3:
+            return rf"(?<!\w){re.escape(stem)}[sx]?(?!\w)"
+    return rf"(?<!\w){re.escape(tok)}(?!\w)"
+
+
 def _build_fts_queries(raw_query: str) -> tuple[str, str]:
     """Return (AND query, OR query) for SQLite FTS5."""
     unique_tokens = _extract_query_tokens(raw_query)
     if not unique_tokens:
         return "", ""
-    parts = [f'"{tok}"*' for tok in unique_tokens]
-    return " AND ".join(parts), " OR ".join(parts)
+    and_parts: list[str] = []
+    or_parts: list[str] = []
+    for tok in unique_tokens:
+        if len(tok) >= 4 and tok.endswith(("s", "x")):
+            stem = tok[:-1]
+            and_parts.append(f'("{tok}"* OR "{stem}"*)')
+            or_parts.extend([f'"{tok}"*', f'"{stem}"*'])
+        else:
+            and_parts.append(f'"{tok}"*')
+            or_parts.append(f'"{tok}"*')
+    return " AND ".join(and_parts), " OR ".join(dict.fromkeys(or_parts))
 
 
 def _compute_lexical_match(
@@ -565,14 +597,20 @@ def _compute_lexical_match(
 
     title_hits = 0
     total_hits = 0
+    exact_hits = 0
     for tok in tokens:
-        pat = rf"(?<!\w){re.escape(tok)}(?!\w)"
-        in_title = bool(re.search(pat, combined_meta))
-        in_body = bool(re.search(pat, folded_body))
+        exact_pat = rf"(?<!\w){re.escape(tok)}(?!\w)"
+        inflect_pat = _token_inflection_pattern(tok)
+        exact_title = bool(re.search(exact_pat, combined_meta))
+        exact_body = bool(re.search(exact_pat, folded_body))
+        in_title = exact_title or bool(re.search(inflect_pat, combined_meta))
+        in_body = exact_body or bool(re.search(inflect_pat, folded_body))
         if in_title:
             title_hits += 1
         if in_title or in_body:
             total_hits += 1
+        if exact_title or exact_body:
+            exact_hits += 1
 
     hit_ratio = total_hits / len(tokens)
     has_word_match = total_hits > 0
@@ -584,7 +622,8 @@ def _compute_lexical_match(
     elif phrase_in_body:
         boost += 0.18
     elif hit_ratio == 1.0:
-        boost += 0.14 + (0.10 if title_hits == len(tokens) else 0.0)
+        exact_bonus = 0.04 if exact_hits == len(tokens) else 0.0
+        boost += 0.12 + exact_bonus + (0.10 if title_hits == len(tokens) else 0.0)
     elif hit_ratio > 0.0:
         boost += 0.08 * hit_ratio
 
@@ -1079,11 +1118,96 @@ class FlashbackDB:
             ).fetchone()
             return int(row["id"]) if row else None
 
+    def get_captures_needing_structuring(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Return captures (>= 60 chars) that do not yet start with [Synthèse structurée]."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, source_type, url, domain, title, text_path, full_text, created_at
+                FROM captures
+                WHERE LENGTH(TRIM(full_text)) >= 60
+                  AND LTRIM(full_text) NOT LIKE '[Synthèse structurée]%'
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_structured_summary_to_capture(
+        self,
+        capture_id: int,
+        structured_block: str,
+        vec: np.ndarray | None,
+        embedding_model: str | None,
+    ) -> bool:
+        """Prepend [Synthèse structurée] to an existing capture and index it as chunk 0."""
+        clean_block = (structured_block or "").strip()
+        if not clean_block:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT url, domain, title, text_path, full_text FROM captures WHERE id = ?",
+                (capture_id,),
+            ).fetchone()
+            if not row:
+                return False
+
+            existing_full = (row["full_text"] or "").strip()
+            if existing_full.lstrip().startswith("[Synthèse structurée]"):
+                return False
+
+            new_full_text = f"{clean_block}\n\n{existing_full}".strip() if existing_full else clean_block
+            self._conn.execute(
+                "UPDATE captures SET full_text = ? WHERE id = ?",
+                (new_full_text, capture_id),
+            )
+            if row["text_path"]:
+                self.save_text_file(row["text_path"], new_full_text)
+
+            self._conn.execute(
+                "UPDATE chunks SET chunk_index = chunk_index + 1 WHERE capture_id = ?",
+                (capture_id,),
+            )
+
+            emb_blob = vec.astype(np.float32).tobytes() if vec is not None else None
+            emb_dim = int(vec.shape[0]) if vec is not None else None
+            emb_model_used = embedding_model if vec is not None else None
+            pending = 0 if vec is not None else 1
+
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO chunks (
+                    capture_id, chunk_index, chunk_text, start_time, deep_link,
+                    embedding, embedding_model, embedding_dim, pending_embedding
+                ) VALUES (?, 0, ?, NULL, ?, ?, ?, ?, ?)
+                """,
+                (
+                    capture_id,
+                    clean_block,
+                    row["url"],
+                    emb_blob,
+                    emb_model_used,
+                    emb_dim,
+                    pending,
+                ),
+            )
+            chunk_id = int(cur.lastrowid)
+            if self._fts_enabled:
+                cur.execute(
+                    "INSERT INTO chunks_fts (chunk_id, capture_id, title, domain, chunk_text) VALUES (?, ?, ?, ?, ?)",
+                    (chunk_id, capture_id, row["title"] or "", row["domain"] or "", clean_block),
+                )
+            self._conn.commit()
+            self._invalidate_vec_cache()
+            return True
+
     def get_captures_needing_vlm(self, limit: int = 200) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT id, url, domain, title, image_path, text_path, full_text
+                SELECT id, source_type, url, domain, title, image_path, text_path, full_text
                 FROM captures
                 WHERE source_type IN ('web', 'video')
                   AND image_path IS NOT NULL
@@ -2261,6 +2385,14 @@ class FlashbackDB:
                         fuzzy_terms_by_cid[cid] = m_words
                         chunk_rows_cache.setdefault(cid, dict(r))
                         keyword_used = True
+            elif query_tokens and chunk_rows_cache:
+                for cid, r in chunk_rows_cache.items():
+                    f_score, m_words = _fuzzy_match_tokens(
+                        query_tokens, r.get("title") or "", r.get("domain") or "", r.get("chunk_text") or ""
+                    )
+                    if f_score >= 0.45 and m_words:
+                        fuzzy_scores[cid] = f_score
+                        fuzzy_terms_by_cid[cid] = m_words
 
         all_chunk_ids = (
             set(semantic_scores.keys()) | set(keyword_scores.keys()) | set(fuzzy_scores.keys())
@@ -2290,7 +2422,7 @@ class FlashbackDB:
 
             if semantic_used and not has_lexical_hit:
                 if keyword_used:
-                    if raw_sem < 0.58 or raw_sem < (max_raw_sem - 0.10):
+                    if raw_sem < 0.50 or raw_sem < (max_raw_sem - 0.15):
                         continue
                 else:
                     if raw_sem < 0.46 or raw_sem < (max_raw_sem - 0.18):

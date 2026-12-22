@@ -2360,6 +2360,489 @@ def test_social_feed_single_capture_click_through_and_dedup(client):
     assert test_client.get(f"/api/captures/{v1.json()['capture_id']}").status_code == 200
 
 
+def test_social_photo_post_keeps_full_description_at_top(client):
+    test_client, _storage = client
+    img_b64 = _make_sample_jpeg_b64(1280, 720)
+    full_post = (
+        "🚨 متصفح بحجم صورة تقريبًا... وفيه كل ده؟! 🔥 😳\n\n"
+        "مطور قرر يبني متصفح ويب باستخدام Rust، والنتيجة تطبيق حجمه أقل من 1 ميجابايت فقط! 🤯\n\n"
+        "اسمه Madify، وهو متصفح خفيف لنظام Windows 10 و11، ويأتي بمجموعة مميزات مثيرة للاهتمام:\n\n"
+        "🔹 حجم التطبيق أقل من 1 MB.\n\n"
+        "🔹 12 سمة لونية لتخصيص الواجهة."
+    )
+    noisy_payload = (
+        f"{full_post}\n\n"
+        "Compte vérifié\n\n"
+        "1 h ·\n\n"
+        "·\n\n"
+        "12 commentaires\n\n"
+        "Écrire un commentaire…"
+    )
+
+    test_client.post("/api/settings", json={"vlm_enabled": True, "vlm_model": "qwen2.5-vl"})
+    with (
+        patch("main.list_models", return_value={"connected": True, "models": ["qwen2.5-vl"], "error": None}),
+        patch("main.get_embeddings", side_effect=LMStudioError("offline")),
+        patch(
+            "main.describe_web_image_vlm",
+            new=AsyncMock(
+                return_value="[Synthèse structurée]\n• Sujet / Titre : Madify\n\n[Description visuelle] :\nPage GitHub du navigateur."
+            ),
+        ),
+    ):
+        resp = test_client.post(
+            "/api/capture",
+            json={
+                "source_type": "web",
+                "url": "https://www.facebook.com/photo?fbid=122200308860625049&set=a.122096671688625049",
+                "title": "Facebook",
+                "text": noisy_payload,
+                "image_base64": img_b64,
+                "is_image_page": True,
+            },
+        )
+    assert resp.status_code == 200
+    assert resp.json()["vlm_used"] is True
+    detail = test_client.get(f"/api/captures/{resp.json()['capture_id']}").json()
+    stored = detail["full_text"]
+    assert stored.startswith(full_post)
+    assert "Compte vérifié" not in stored
+    assert "12 commentaires" not in stored
+    assert "Écrire un commentaire" not in stored
+    assert "[Description visuelle]" in stored
+
+
+def test_vlm_video_global_context_and_rich_keywords(client):
+    test_client, _storage = client
+    import lmstudio_client
+
+    img_b64 = _make_sample_jpeg_b64(640, 360)
+    captured_prompts: list[str] = []
+
+    async def fake_chat(_url, messages, _model, **_kwargs):
+        content = messages[0]["content"]
+        if isinstance(content, list):
+            for part in content:
+                if part.get("type") == "text":
+                    captured_prompts.append(part["text"])
+        else:
+            captured_prompts.append(content)
+        return (
+            "[Synthèse structurée]\n"
+            "• Sujet / Titre : Jeu vidéo Valorant — Cinématique lore trahison\n"
+            "• Contexte global : Vidéo consacrée au jeu vidéo FPS compétitif Valorant et à son histoire.\n"
+            "• Description : Scène narrative autour d'une horloge symbolisant le temps et la trahison.\n"
+            "• Contexte & Mots-clés : jeu vidéo, FPS, gaming, Riot Games, Valorant, lore, cinématique, "
+            "trahison, horloge, temps, mystère, agent, histoire\n\n"
+            "[Description visuelle] :\n"
+            "Contexte de l'image : Scène sombre issue du jeu vidéo Valorant montrant une horloge centrale."
+        )
+
+    # 1. describe_frame_vlm enforces global context + 12-20 keywords starting with main domain
+    with patch("lmstudio_client.chat_completion", side_effect=fake_chat):
+        frame_out = asyncio.run(
+            lmstudio_client.describe_frame_vlm(
+                "http://127.0.0.1:1234",
+                img_b64,
+                "Valorant Lore - La Trahison",
+                120,
+                "LFM3-VL-2B",
+            )
+        )
+    assert frame_out is not None
+    assert "• Contexte global :" in captured_prompts[-1]
+    assert "12 à 20 mots-clés" in captured_prompts[-1]
+    assert "jeu vidéo" in captured_prompts[-1].lower()
+
+    # 2. describe_web_image_vlm receives video context_text & is_video=True during /api/capture
+    test_client.post("/api/settings", json={"vlm_enabled": True, "vlm_model": "LFM3-VL-2B"})
+    seen_calls: list[dict] = []
+
+    async def spy_web_vlm(_url, _img, title, url, _model, **kwargs):
+        seen_calls.append({"title": title, "url": url, **kwargs})
+        return "[Synthèse structurée]\n• Sujet / Titre : Valorant\n\n[Description visuelle] :\nContexte de l'image : Jeu vidéo."
+
+    with (
+        patch("main.list_models", return_value={"connected": True, "models": ["LFM3-VL-2B"], "error": None}),
+        patch("main.describe_web_image_vlm", side_effect=spy_web_vlm),
+        patch("main.get_embeddings", side_effect=LMStudioError("offline")),
+    ):
+        resp = test_client.post(
+            "/api/capture",
+            json={
+                "source_type": "video",
+                "url": "https://www.facebook.com/reel/555666777",
+                "title": "Facebook",
+                "text": "Analyse complète du nouveau trailer du jeu vidéo Valorant : trahison et mystère.",
+                "image_base64": img_b64,
+                "is_video_page": True,
+            },
+        )
+    assert resp.status_code == 200
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["is_video"] is True
+    assert "Valorant" in seen_calls[0]["context_text"]
+
+    # 3. _clean_vlm_context_excerpt strips prior VLM blocks before re-analyzing
+    prior_full_text = (
+        "Description originale du poste.\n\n"
+        "[Synthèse structurée]\n• Sujet / Titre : Ancien\n\n[Description visuelle] :\nAncienne desc."
+    )
+    assert lmstudio_client._clean_vlm_context_excerpt(prior_full_text) == "Description originale du poste."
+
+    # 4. describe_web_image_vlm embeds context_text & video instructions when is_video=True
+    with patch("lmstudio_client.chat_completion", side_effect=fake_chat):
+        asyncio.run(
+            lmstudio_client.describe_web_image_vlm(
+                "http://127.0.0.1:1234",
+                img_b64,
+                "Facebook",
+                "https://www.facebook.com/reel/555666777",
+                "LFM3-VL-2B",
+                context_text=prior_full_text,
+                is_video=True,
+            )
+        )
+    assert "Description originale du poste." in captured_prompts[-1]
+    assert "Ancienne desc." not in captured_prompts[-1]
+    assert "de la vidéo" in captured_prompts[-1]
+    assert "• Contexte global :" in captured_prompts[-1]
+
+    # 5. structure_page_text_llm includes Contexte global and 12-20 keywords
+    with patch("lmstudio_client.chat_completion", side_effect=fake_chat):
+        asyncio.run(
+            lmstudio_client.structure_page_text_llm(
+                "http://127.0.0.1:1234",
+                "qwen3-8b",
+                "Valorant Lore",
+                "https://www.youtube.com/watch?v=abc",
+                "Vidéo sur le jeu vidéo Valorant et l'histoire cachée autour de l'horloge et de la trahison.",
+            )
+        )
+    assert "• Contexte global :" in captured_prompts[-1]
+    assert "12 à 20 mots-clés" in captured_prompts[-1]
+
+
+def test_embed_ubatch_flag_and_http_400_fallback(tmp_path: Path):
+    import httpx
+    import lmstudio_client
+    import local_engine
+    import zipfile
+
+    # 1. local_engine launches embed llama-server with -b 4096 -ub 4096 so long chunks > 512 tokens succeed
+    eng = local_engine.LocalEngineManager(tmp_path)
+    sample_zip = tmp_path / "llama_embed.zip"
+    with zipfile.ZipFile(sample_zip, "w") as zf:
+        zf.writestr("llama-server.exe", b"MZ" + b"\x00" * 1024)
+    eng._extract_engine_zip(sample_zip)
+
+    spec = local_engine.MODEL_BY_ID["bge-m3"]
+    mf = eng.model_file_path(spec)
+    mf.parent.mkdir(parents=True, exist_ok=True)
+    mf.write_bytes(b"GGUF" + b"\x00" * (1024 * 1024 + 16))
+
+    launched_cmds: list[list[str]] = []
+
+    class FakeProc:
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, _timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def fake_popen(cmd, **_kw):
+        launched_cmds.append(list(cmd))
+        return FakeProc()
+
+    with (
+        patch("local_engine.subprocess.Popen", side_effect=fake_popen),
+        patch.object(eng, "_wait_server_ready", new=AsyncMock(return_value=None)),
+    ):
+        url = asyncio.run(eng.ensure_model_running("embed", "bge-m3"))
+    assert url == "http://127.0.0.1:8766"
+    assert launched_cmds
+    cmd = launched_cmds[0]
+    assert "--embeddings" in cmd
+    assert "-b" in cmd and cmd[cmd.index("-b") + 1] == "4096"
+    assert "-ub" in cmd and cmd[cmd.index("-ub") + 1] == "4096"
+
+    # 2. get_embeddings recovers from HTTP 400 (oversized item) by splitting batch & shrinking item
+    seen_inputs: list[list[str]] = []
+
+    class FakeEmbedClient:
+        async def post(self, url_arg, json=None, **_kw):
+            batch = (json or {}).get("input") or []
+            seen_inputs.append(list(batch))
+            req = httpx.Request("POST", url_arg)
+            if any(len(x) > 2200 for x in batch):
+                return httpx.Response(
+                    400,
+                    json={"error": "input is too large to process"},
+                    request=req,
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"index": idx, "embedding": [1.0, 0.0, 0.0, 0.0]}
+                        for idx in range(len(batch))
+                    ]
+                },
+                request=req,
+            )
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def fake_ctx(_timeout):
+        yield FakeEmbedClient(), False
+
+    with patch("lmstudio_client._http_client_ctx", side_effect=fake_ctx):
+        vecs = asyncio.run(
+            lmstudio_client.get_embeddings(
+                "http://127.0.0.1:8766",
+                ["court texte valide", "x" * 3500, "autre texte valide"],
+                "bge-m3",
+                batch_size=16,
+            )
+        )
+    assert len(vecs) == 3
+    assert all(v.shape == (4,) for v in vecs)
+    assert any(len(b) == 1 and len(b[0]) <= 2000 for b in seen_inputs)
+
+
+def test_youtube_transcript_auto_structures_when_enabled_and_vlm_no_echo(client):
+    test_client, _storage = client
+    import lmstudio_client
+
+    img_b64 = _make_sample_jpeg_b64(640, 360)
+    vec = np.ones(4, dtype=np.float32)
+
+    # 1. Enable ai_structuring_enabled -> YouTube transcript capture runs structure_page_text_llm automatically
+    test_client.post("/api/settings", json={"ai_structuring_enabled": True})
+    with (
+        patch("main.list_models", return_value={"connected": True, "models": ["LFM3-VL-2B"], "error": None}),
+        patch("main.get_embeddings", new=AsyncMock(return_value=[vec, vec])),
+        patch(
+            "main.structure_page_text_llm",
+            new=AsyncMock(
+                return_value=(
+                    "[Synthèse structurée]\n"
+                    "• Sujet / Titre : Linux sur smartphone OnePlus 6\n"
+                    "• Contexte global : Tutoriel système d'exploitation mobile alternatif sous Linux.\n"
+                    "• Description : Installation de /e/OS sur un ancien téléphone.\n"
+                    "• Contexte & Mots-clés : système d'exploitation, Linux, Android, /e/OS, OnePlus 6, tutoriel"
+                )
+            ),
+        ),
+    ):
+        resp = test_client.post(
+            "/api/youtube/check",
+            json={
+                "video_id": "ytStruct01",
+                "title": "Linux sur un vieux smartphone",
+                "url": "https://www.youtube.com/watch?v=ytStruct01",
+                "image_base64": img_b64,
+                "transcript_language": "fr",
+                "transcript_segments": [
+                    {
+                        "text": "Bonjour à tous, aujourd'hui je vous montre comment installer /e/OS basé sur Linux sur un OnePlus 6.",
+                        "start": 0.0,
+                    },
+                ],
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mode"] == "transcript"
+    assert body["chunks_count"] == 2  # structured summary chunk + transcript chunk
+    detail = test_client.get(f"/api/captures/{body['capture_id']}").json()
+    assert detail["full_text"].startswith("[Synthèse structurée]\n• Sujet / Titre : Linux sur smartphone OnePlus 6")
+    assert detail["full_text"].count("[Synthèse structurée]") == 1
+    assert "[00:00] Bonjour à tous" in detail["full_text"]
+
+    # 2. _sanitize_vlm_output strips echoed prompt context lines & prompt puts source before format template
+    echoed = (
+        "[Synthèse structurée]\n"
+        "• Sujet / Titre : Demo\n\n"
+        "[Description visuelle] :\n"
+        "Contexte de l'image : Personne devant un micro.\n\n"
+        "Page source : « Demo » (https://example.com).\n"
+        "Règle essentielle : ne pas répéter."
+    )
+    sanitized = lmstudio_client._sanitize_vlm_output(echoed)
+    assert sanitized is not None
+    assert "Page source :" not in sanitized
+    assert "Règle essentielle :" not in sanitized
+    assert sanitized.endswith("Contexte de l'image : Personne devant un micro.")
+
+    captured_prompt = []
+
+    async def capture_prompt(_url, messages, _model, **_kw):
+        for p in messages[0]["content"]:
+            if p.get("type") == "text":
+                captured_prompt.append(p["text"])
+        return echoed
+
+    with patch("lmstudio_client.chat_completion", side_effect=capture_prompt):
+        out = asyncio.run(
+            lmstudio_client.describe_web_image_vlm(
+                "http://127.0.0.1:1234",
+                img_b64,
+                "Demo",
+                "https://example.com",
+                "LFM3-VL-2B",
+                context_text="Contexte test",
+                is_video=True,
+            )
+        )
+    assert out is not None and "Page source :" not in out
+    assert captured_prompt[0].index("Page source :") < captured_prompt[0].index("[Synthèse structurée]")
+
+
+def test_batch_structure_all_database_with_llm(client):
+    test_client, _storage = client
+    vec = np.ones(4, dtype=np.float32)
+
+    # 1. Capture a YouTube transcript and a web page with ai_structuring_enabled=False
+    with patch("main.get_embeddings", new=AsyncMock(return_value=[vec])):
+        yt_resp = test_client.post(
+            "/api/youtube/check",
+            json={
+                "video_id": "batchYt01",
+                "title": "Valorant Lore Episode 1",
+                "url": "https://www.youtube.com/watch?v=batchYt01",
+                "transcript_language": "fr",
+                "transcript_segments": [
+                    {
+                        "text": "Analyse complète du jeu vidéo Valorant, du lore, des agents et de l'histoire cachée.",
+                        "start": 0.0,
+                    },
+                ],
+            },
+        )
+        web_resp = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://example.com/valorant-guide",
+                "title": "Guide Valorant",
+                "text": "Guide complet du jeu vidéo FPS Valorant : agents, cartes, stratégies et classement.",
+            },
+        )
+        already_resp = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://example.com/already-structured",
+                "title": "Déjà structuré",
+                "text": "[Synthèse structurée]\n• Sujet / Titre : Déjà fait\n\nContenu détaillé de l'article déjà structuré précédemment.",
+            },
+        )
+    assert yt_resp.status_code == 200 and web_resp.status_code == 200 and already_resp.status_code == 200
+    yt_id = yt_resp.json()["capture_id"]
+    web_id = web_resp.json()["capture_id"]
+
+    # 2. Trigger POST /api/structure-all -> structures only the 2 unstructured captures
+    with (
+        patch("main.list_models", return_value={"connected": True, "models": ["LFM3-VL-2B"], "error": None}),
+        patch(
+            "main.structure_page_text_llm",
+            new=AsyncMock(
+                return_value=(
+                    "• Sujet / Titre : Jeu vidéo Valorant\n"
+                    "• Contexte global : Contenu consacré au jeu vidéo FPS compétitif Valorant.\n"
+                    "• Description : Présentation détaillée du jeu.\n"
+                    "• Contexte & Mots-clés : jeu vidéo, FPS, gaming, Valorant, Riot Games"
+                )
+            ),
+        ),
+        patch("main.get_single_embedding", new=AsyncMock(return_value=vec)),
+    ):
+        st_resp = test_client.post("/api/structure-all")
+        assert st_resp.status_code == 200
+        assert st_resp.json()["status"] == "started"
+        assert st_resp.json()["reindex"]["mode"] == "structure"
+        assert st_resp.json()["reindex"]["total"] == 2
+
+        for _ in range(30):
+            st = test_client.get("/api/reindex/status").json()
+            if not st["running"]:
+                break
+            time.sleep(0.05)
+
+    assert st["done"] == 2
+    assert st["errors"] == 0
+
+    for cid, expected_fragment in (
+        (yt_id, "[00:00] Analyse complète"),
+        (web_id, "Guide complet du jeu vidéo FPS Valorant"),
+    ):
+        det = test_client.get(f"/api/captures/{cid}").json()
+        assert det["full_text"].startswith("[Synthèse structurée]\n• Sujet / Titre : Jeu vidéo Valorant")
+        assert expected_fragment in det["full_text"]
+
+    # 3. Calling /api/structure-all again finds nothing left to do
+    with patch("main.list_models", return_value={"connected": True, "models": ["LFM3-VL-2B"], "error": None}):
+        again = test_client.post("/api/structure-all")
+        assert again.status_code == 200
+        assert again.json()["status"] == "nothing_to_do"
+
+
+def test_search_singular_plural_and_typo_with_existing_exact_hits(client):
+    test_client, _storage = client
+
+    with patch("main.get_embeddings", side_effect=LMStudioError("offline")):
+        # 3 unrelated pages containing exact singular "serveur" so fts_and_hits >= 3
+        for idx in range(3):
+            test_client.post(
+                "/api/capture",
+                json={
+                    "url": f"https://docs.local/server-{idx}",
+                    "title": f"Config {idx}",
+                    "text": f"Démarrer le serveur local numéro {idx} sur le port 8765.",
+                },
+            )
+        # Target video mentioning only plural "serveurs"
+        vid_resp = test_client.post(
+            "/api/capture",
+            json={
+                "source_type": "video",
+                "url": "https://www.youtube.com/watch?v=srvPlural01",
+                "title": "Problème de ping en Algérie",
+                "text": "Discussion sur les serveurs de jeux vidéo en Afrique du Nord et le ping.",
+                "is_video_page": True,
+            },
+        )
+    assert vid_resp.status_code == 200
+    vid_id = vid_resp.json()["capture_id"]
+
+    with patch("main.get_single_embedding", return_value=None):
+        # 1. Singular "serveur" finds the plural "serveurs" video despite >= 3 singular hits
+        s_sing = test_client.post("/api/search", json={"query": "serveur", "multilingual": False}).json()
+        assert any(r["capture_id"] == vid_id for r in s_sing["results"])
+
+        # 2. Plural "serveurs" also finds singular "serveur" pages
+        s_plur = test_client.post("/api/search", json={"query": "serveurs", "multilingual": False}).json()
+        assert len(s_plur["results"]) == 4
+
+        # 3. Typo "servuer" finds "serveurs" / "serveur" via fuzzy matching
+        s_typo = test_client.post("/api/search", json={"query": "servuer", "multilingual": False}).json()
+        assert any(r["capture_id"] == vid_id for r in s_typo["results"])
+
+
+
+
+
+
+
+
 
 
 

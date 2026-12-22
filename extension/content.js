@@ -216,7 +216,10 @@
     }
   }
 
-  function collectTextFromRoot(rootEl, { viewportOnly = false } = {}) {
+  function collectTextFromRoot(
+    rootEl,
+    { viewportOnly = false, includeComplementary = false, ignoreBanner = false, plainHeadings = false } = {}
+  ) {
     if (!rootEl) return "";
     const out = [];
     const seenHeadings = new Set();
@@ -230,12 +233,24 @@
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
-      if (SKIP_TAGS.has(node.tagName)) return;
+      if (SKIP_TAGS.has(node.tagName) && !(includeComplementary && node.tagName === "ASIDE")) return;
       const role = node.getAttribute("role");
-      if (role === "navigation" || role === "contentinfo" || role === "menu" || role === "complementary") return;
+      if (
+        role === "navigation" ||
+        role === "contentinfo" ||
+        role === "menu" ||
+        (ignoreBanner && role === "banner") ||
+        (!includeComplementary && role === "complementary")
+      ) {
+        return;
+      }
       if (isElementHidden(node)) return;
 
       const tag = node.tagName;
+      if (tag === "BR") {
+        out.push("\n");
+        return;
+      }
       const hPrefix = HEADING_PREFIX[tag];
       const isBlock = BLOCK_TAGS.has(tag);
 
@@ -243,13 +258,15 @@
         if (isOutsideViewport(node, vh)) return;
       }
 
-      if (hPrefix) {
+      if (hPrefix && !plainHeadings) {
         const hText = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
-        if (hText && hText.length <= 180 && !seenHeadings.has(hText)) {
-          seenHeadings.add(hText);
-          out.push(`\n\n${hPrefix}${hText}\n\n`);
+        if (hText && hText.length <= 180) {
+          if (!seenHeadings.has(hText)) {
+            seenHeadings.add(hText);
+            out.push(`\n\n${hPrefix}${hText}\n\n`);
+          }
+          return;
         }
-        return;
       }
 
       if (isBlock) out.push("\n\n");
@@ -283,7 +300,12 @@
     "follow", "following", "subscribe", "subscribed", "join", "see more", "show more", "show less",
     "see translation", "hide translation", "see original", "rate this translation",
     "original audio", "like", "comment", "share", "send", "save", "reply", "more",
-    "sponsored", "sponsorisé", "publicité", "suggestions"
+    "sponsored", "sponsorisé", "publicité", "suggestions",
+    "compte vérifié", "verified account", "afficher plus", "lire la suite", "read more",
+    "shared with public", "shared with: public", "laisser un commentaire",
+    "écrire un commentaire", "écrire un commentaire...", "écrire un commentaire…",
+    "write a comment", "write a comment...", "write a comment…",
+    "toutes les réactions :", "all reactions:"
   ]);
 
   function cleanExtractedNoise(rawText) {
@@ -299,9 +321,11 @@
       if (!line) continue;
       const withoutHeading = line.replace(/^#{1,4}\s+/, "").trim();
       if (!withoutHeading) continue;
-      // Drop isolated numeric counters, "+5", or tiny relative timestamps ("1 j", "2 h", "3 min")
+      if (/^[·•….\-|—\s]+$/.test(withoutHeading)) continue;
+      // Drop isolated numeric counters, "+5", engagement counts, or tiny relative timestamps ("1 j", "2 h ·", "3 min")
       if (/^[+]?\d+(?:[.,]\d+)?\s*[kKmMbB]?$/.test(withoutHeading)) continue;
-      if (/^\d+\s*(j|h|m|min|s|sem|d|hr|hrs|w|mo|y)$/i.test(withoutHeading)) continue;
+      if (/^\d+(?:[.,]\d+)?\s*[kKmMbB]?\s*(commentaires?|partages?|vues?|réactions?|comments?|shares?|views?|reactions?|likes?)$/i.test(withoutHeading)) continue;
+      if (/^\d+\s*(j|h|m|min|s|sem|d|hr|hrs|w|mo|y)\s*[·•]*$/i.test(withoutHeading)) continue;
       const low = withoutHeading.toLowerCase();
       if (UI_NOISE_LINES.has(low)) continue;
       if (/^voir \d+ réponses?$/i.test(low) || /^view \d+ repl(y|ies)$/i.test(low)) continue;
@@ -354,7 +378,7 @@
       const clean = (raw || "").replace(/\s+/g, " ").trim();
       if (clean.length < 3 || seen.has(clean.toLowerCase())) return;
       if (/,\s*(voir la story|see story)$/i.test(clean)) return;
-      if (/^(en ligne|indicateur de statut|photo de profil|profile picture|peut être une (image|illustration) de|may be an (image|illustration) of)/i.test(clean)) return;
+      if (/^(en ligne|indicateur de statut|photo de profil|profile picture|peut être une (image|illustration) de|may be an (image|illustration) of|peut être un graphique de texte|may be a graphic of text|aucune description de photo disponible|no photo description available|no description available)/i.test(clean)) return;
       if (totalLen >= 3000) return;
       seen.add(clean.toLowerCase());
       descriptions.push(clean);
@@ -467,6 +491,102 @@
     }
   }
 
+  const SOCIAL_HOSTS = new Set([
+    "facebook.com",
+    "instagram.com",
+    "x.com",
+    "twitter.com",
+    "linkedin.com",
+    "tiktok.com",
+    "reddit.com",
+    "threads.net",
+    "threads.com",
+  ]);
+
+  function getNormalizedSocialHost(urlStr = location.href) {
+    try {
+      let host = new URL(urlStr).hostname.toLowerCase();
+      for (const p of ["www.", "m.", "web.", "mobile.", "old."]) {
+        if (host.startsWith(p)) {
+          host = host.slice(p.length);
+          break;
+        }
+      }
+      if (host === "fb.watch") return "facebook.com";
+      if (host === "twitter.com") return "x.com";
+      if (host === "vm.tiktok.com" || host === "vt.tiktok.com") return "tiktok.com";
+      if (host === "threads.com") return "threads.net";
+      return SOCIAL_HOSTS.has(host) ? host : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function isSocialPageHost() {
+    return Boolean(getNormalizedSocialHost(location.href));
+  }
+
+  function isDedicatedSocialPostUrl(urlStr = location.href) {
+    const socialHost = getNormalizedSocialHost(urlStr);
+    if (!socialHost) return false;
+    try {
+      const u = new URL(urlStr);
+      const rawHost = u.hostname.toLowerCase();
+      const path = (u.pathname || "/").toLowerCase().replace(/\/+$/, "") || "/";
+
+      if (socialHost === "facebook.com") {
+        if (rawHost === "fb.watch" || rawHost.endsWith(".fb.watch")) return true;
+        if (path === "/watch") return u.searchParams.has("v");
+        if (path === "/photo" || path === "/photo.php" || path === "/video.php" || path === "/story.php") {
+          return true;
+        }
+        if (/^\/reels\/[^/]+/.test(path) || path.includes("/reel/")) return true;
+        return (
+          path.includes("/photos/") ||
+          path.includes("/videos/") ||
+          path.includes("/posts/") ||
+          path.includes("/permalink") ||
+          path.includes("/share/")
+        );
+      }
+      if (socialHost === "instagram.com") {
+        return (
+          path.includes("/p/") ||
+          path.includes("/reel/") ||
+          /^\/reels\/[^/]+/.test(path) ||
+          path.includes("/tv/")
+        );
+      }
+      if (socialHost === "x.com") {
+        return path.includes("/status/");
+      }
+      if (socialHost === "linkedin.com") {
+        return (
+          path.includes("/posts/") ||
+          path.includes("/feed/update/") ||
+          path.includes("/pulse/")
+        );
+      }
+      if (socialHost === "tiktok.com") {
+        return (
+          rawHost.startsWith("vm.tiktok.") ||
+          rawHost.startsWith("vt.tiktok.") ||
+          path.includes("/video/") ||
+          path.includes("/photo/")
+        );
+      }
+      if (socialHost === "reddit.com") {
+        return path.includes("/comments/");
+      }
+      if (socialHost === "threads.net") {
+        return path.includes("/post/");
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
   function detectVideoContext() {
     const urlIsVideo = isSocialOrVideoUrl(location.href);
     const videos = Array.from(document.querySelectorAll("video"));
@@ -498,15 +618,7 @@
     }
 
     const dialogRoot = activeVideo ? activeVideo.closest('[role="dialog"], [aria-modal="true"]') : null;
-    const host = (location.hostname || "").toLowerCase();
-    const isSocialHost =
-      host.includes("facebook.com") ||
-      host.includes("instagram.com") ||
-      host.includes("tiktok.com") ||
-      host.includes("x.com") ||
-      host.includes("twitter.com") ||
-      host.includes("reddit.com") ||
-      host.includes("threads.net");
+    const isSocialHost = isSocialPageHost();
 
     const hasProminentVideo = Boolean(
       activeVideo &&
@@ -556,14 +668,369 @@
     return best;
   }
 
+  const SOCIAL_CARD_SELECTOR =
+    'article, [role="article"], [data-pagelet^="FeedUnit"], [data-testid="tweet"], div.feed-shared-update-v2, shreddit-post';
+
+  function pickPrimaryVisibleSocialCard() {
+    const vh = window.innerHeight || 720;
+    const candidates = Array.from(document.querySelectorAll(SOCIAL_CARD_SELECTOR));
+    let best = null;
+    let bestVisibleH = 0;
+
+    for (const card of candidates) {
+      if (isElementHidden(card)) continue;
+      if (card.parentElement && card.parentElement.closest(SOCIAL_CARD_SELECTOR)) continue;
+      const rect = card.getBoundingClientRect();
+      if (rect.width < 200 || rect.height < 80) continue;
+      const visibleH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+      if (visibleH >= 60 && visibleH > bestVisibleH) {
+        bestVisibleH = visibleH;
+        best = card;
+      }
+    }
+    return best;
+  }
+
+  function dedupeRootsByContainment(elements) {
+    const unique = [];
+    for (const el of elements) {
+      if (!el || isElementHidden(el)) continue;
+      if (unique.includes(el)) continue;
+      unique.push(el);
+    }
+    return unique.filter((el) => !unique.some((other) => other !== el && other.contains(el)));
+  }
+
+  function getSocialFocalRoots(socialHost, { activeDialog, isDedicatedPost, mainCandidate } = {}) {
+    if (activeDialog) return [activeDialog];
+    if (isDedicatedPost) {
+      const candidates = [];
+      if (socialHost === "facebook.com") {
+        candidates.push(...document.querySelectorAll('[role="complementary"]'));
+      }
+      if (mainCandidate) candidates.push(mainCandidate);
+      candidates.push(
+        ...document.querySelectorAll('shreddit-post, [role="main"], main, article, [role="article"]')
+      );
+      const roots = dedupeRootsByContainment(candidates);
+      return roots.length > 0 ? roots : document.body ? [document.body] : [];
+    }
+    const primaryCard = pickPrimaryVisibleSocialCard();
+    if (primaryCard) return [primaryCard];
+    return mainCandidate ? [mainCandidate] : document.body ? [document.body] : [];
+  }
+
+  const EXPAND_GENERAL_LABELS = new Set([
+    "en voir plus",
+    "voir plus",
+    "see more",
+    "show more",
+    "afficher plus",
+    "lire la suite",
+    "read more",
+    "…voir plus",
+    "...voir plus",
+    "… voir plus",
+    "…see more",
+    "...see more",
+    "… see more",
+    "عرض المزيد",
+  ]);
+  const EXPAND_MESSAGE_ONLY_LABELS = new Set([
+    "plus",
+    "more",
+    "…plus",
+    "...plus",
+    "…more",
+    "...more",
+  ]);
+  const EXPLICIT_MESSAGE_CONTAINER_SELECTOR = [
+    '[data-ad-rendering-role="story_message"]',
+    '[data-ad-preview="message"]',
+    '[data-testid="post_message"]',
+    '[data-testid="tweetText"]',
+    '[data-e2e="browse-video-desc"]',
+    '[data-e2e="video-desc"]',
+    ".feed-shared-inline-show-more-text",
+    ".update-components-text",
+    ".feed-shared-update-v2__description",
+  ].join(", ");
+
+  function expandSocialPostMoreButtons(roots) {
+    if (!roots || roots.length === 0) return 0;
+    let clicked = 0;
+    const seen = new Set();
+
+    for (const root of roots) {
+      if (!root || typeof root.querySelectorAll !== "function") continue;
+      const btns = root.querySelectorAll('button, [role="button"]');
+      for (const btn of btns) {
+        if (clicked >= 2) return clicked;
+        if (seen.has(btn)) continue;
+        seen.add(btn);
+        if (btn.tagName === "A" || btn.closest("a[href]")) continue;
+        if (btn.hasAttribute("aria-haspopup")) continue;
+        if (isElementHidden(btn)) continue;
+        if (btn.closest('form, [contenteditable="true"], [role="navigation"], nav')) continue;
+
+        const rect = btn.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+
+        const rawLabel = (btn.innerText || btn.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        if (!rawLabel || rawLabel.length > 32) continue;
+
+        const aria = (btn.getAttribute("aria-label") || "").toLowerCase();
+        if (/comment|répons|reply|option|menu|partager|share|like|j'aime/i.test(aria)) continue;
+
+        const inMessageContainer = Boolean(btn.closest(EXPLICIT_MESSAGE_CONTAINER_SELECTOR));
+        const isMatch =
+          EXPAND_GENERAL_LABELS.has(rawLabel) ||
+          (inMessageContainer && EXPAND_MESSAGE_ONLY_LABELS.has(rawLabel));
+        if (!isMatch) continue;
+
+        try {
+          btn.click();
+          clicked += 1;
+        } catch {
+          // Ignore click failure on detached/protected control
+        }
+      }
+    }
+    return clicked;
+  }
+
+  function extractFromSelectorList(roots, selector) {
+    const matched = [];
+    for (const root of roots) {
+      if (!root || typeof root.querySelectorAll !== "function") continue;
+      if (typeof root.matches === "function" && root.matches(selector)) {
+        matched.push(root);
+      }
+      matched.push(...root.querySelectorAll(selector));
+    }
+    const topMatches = dedupeRootsByContainment(matched);
+    if (topMatches.length === 0) return "";
+
+    const blocks = [];
+    const seen = new Set();
+    for (const el of topMatches) {
+      const chunk = cleanExtractedNoise(
+        collectTextFromRoot(el, {
+          viewportOnly: false,
+          includeComplementary: true,
+          ignoreBanner: true,
+          plainHeadings: true,
+        })
+      );
+      if (!chunk) continue;
+      const key = chunk.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      blocks.push(chunk);
+    }
+    return blocks.join("\n\n").trim();
+  }
+
+  const FB_STOP_CONTROL_RE =
+    /^(j['’]aime|like|réagir|react|commenter|comment|laisser un commentaire|partager|share|toutes les réactions|all reactions|plus pertinent|most relevant|tous les commentaires|all comments)$/i;
+  const FB_LIKE_ONLY_RE = /^(j['’]aime|like|réagir|react)$/i;
+
+  function isFacebookEngagementBoundary(node, hasBodyContent) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    const tag = node.tagName;
+    const role = node.getAttribute("role");
+    if (tag === "FORM" || node.getAttribute("contenteditable") === "true") return true;
+    const isInteractive = tag === "BUTTON" || role === "button" || role === "toolbar";
+    const aria = (node.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+    if (aria && FB_STOP_CONTROL_RE.test(aria)) {
+      if (FB_LIKE_ONLY_RE.test(aria) && !hasBodyContent) return false;
+      return true;
+    }
+    if (isInteractive) {
+      const label = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+      if (label && FB_STOP_CONTROL_RE.test(label)) {
+        if (FB_LIKE_ONLY_RE.test(label) && !hasBodyContent) return false;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function extractFacebookFallbackDescription(roots) {
+    for (const root of roots) {
+      if (!root) continue;
+      const out = [];
+      let stopped = false;
+      let hasBodyContent = false;
+
+      function walkFb(node) {
+        if (!node || stopped) return;
+        if (node.nodeType === Node.TEXT_NODE) {
+          const txt = (node.nodeValue || "").replace(/\s+/g, " ").trim();
+          if (txt) {
+            out.push(txt);
+            if (!/^\d+\s*(j|h|m|min|s|sem|d|hr|hrs|w|mo|y)\s*[·•]*$/i.test(txt)) {
+              hasBodyContent = true;
+            }
+          }
+          return;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return;
+        if (SKIP_TAGS.has(node.tagName) && node.tagName !== "ASIDE") return;
+        const role = node.getAttribute("role");
+        if (role === "navigation" || role === "contentinfo" || role === "menu" || role === "banner") return;
+        if (isElementHidden(node)) return;
+
+        if (node !== root && isFacebookEngagementBoundary(node, hasBodyContent)) {
+          stopped = true;
+          return;
+        }
+        if (role === "button" || node.tagName === "BUTTON") {
+          return;
+        }
+
+        const tag = node.tagName;
+        if (tag === "BR") {
+          out.push("\n");
+          return;
+        }
+
+        // Skip leading author/page header before post body starts
+        if (!hasBodyContent && (tag === "H1" || tag === "H2" || tag === "H3" || tag === "H4" || tag === "HEADER")) {
+          const hTxt = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+          if (hTxt && hTxt.length <= 120) {
+            return;
+          }
+        }
+        if (!hasBodyContent && tag === "A") {
+          const aTxt = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+          if (aTxt && aTxt.length <= 80 && !aTxt.startsWith("#") && !/^https?:\/\//i.test(aTxt)) {
+            return;
+          }
+        }
+
+        const isBlock = BLOCK_TAGS.has(tag);
+        if (isBlock) out.push("\n\n");
+        for (const child of node.childNodes) {
+          walkFb(child);
+          if (stopped) break;
+        }
+        if (isBlock) out.push("\n\n");
+      }
+
+      walkFb(root);
+      const raw = out
+        .join(" ")
+        .replace(/[ \t]*\n[ \t]*/g, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .replace(/[ \t]{2,}/g, " ")
+        .trim();
+      const cleaned = cleanExtractedNoise(raw);
+      if (cleaned) return cleaned;
+    }
+    return "";
+  }
+
+  function extractSocialPostDescription(socialHost, focalRoots, { isDedicatedPost = false } = {}) {
+    if (!socialHost || !focalRoots || focalRoots.length === 0) return "";
+
+    if (socialHost === "facebook.com") {
+      const explicit = extractFromSelectorList(
+        focalRoots,
+        '[data-ad-rendering-role="story_message"], [data-ad-preview="message"], [data-testid="post_message"]'
+      );
+      if (explicit) return explicit;
+      return extractFacebookFallbackDescription(focalRoots);
+    }
+
+    if (socialHost === "x.com") {
+      let tweetRoots = focalRoots;
+      if (isDedicatedPost) {
+        const statusMatch = location.pathname.match(/\/status\/(\d+)/i);
+        const statusId = statusMatch ? statusMatch[1] : "";
+        const articles = [];
+        for (const root of focalRoots) {
+          articles.push(...root.querySelectorAll('article[data-testid="tweet"]'));
+        }
+        const focalTweet =
+          (statusId && articles.find((a) => a.querySelector(`a[href*="/status/${statusId}"]`))) ||
+          articles[0];
+        if (focalTweet) tweetRoots = [focalTweet];
+      }
+      return extractFromSelectorList(
+        tweetRoots,
+        '[data-testid="tweetText"], [data-testid="twitterArticleReadView"]'
+      );
+    }
+
+    if (socialHost === "instagram.com") {
+      return extractFromSelectorList(
+        focalRoots,
+        'h1, [class*="_a9zs"] h1, [class*="_a9zs"] span'
+      );
+    }
+
+    if (socialHost === "linkedin.com") {
+      return extractFromSelectorList(
+        focalRoots,
+        '.feed-shared-update-v2__description, .update-components-text, [data-test-id="main-feed-activity-card__commentary"], .feed-shared-inline-show-more-text'
+      );
+    }
+
+    if (socialHost === "tiktok.com") {
+      return extractFromSelectorList(
+        focalRoots,
+        '[data-e2e="browse-video-desc"], [data-e2e="video-desc"], [data-e2e="new-desc-span"], [class*="DivDescriptionContentContainer"]'
+      );
+    }
+
+    if (socialHost === "reddit.com") {
+      return extractFromSelectorList(
+        focalRoots,
+        'h1, [slot="title"], [slot="text-body"], [data-test-id="post-content"], [data-click-id="text"], .expando .usertext-body'
+      );
+    }
+
+    if (socialHost === "threads.net") {
+      return extractFromSelectorList(
+        focalRoots,
+        '[data-pressable-container="true"] [dir="auto"], [data-pressable-container="true"] span[dir="auto"]'
+      );
+    }
+
+    return "";
+  }
+
+  function stripOverlappingLines(broadText, postDesc) {
+    if (!broadText || !postDesc) return broadText || "";
+    const normalizeLine = (l) =>
+      l.replace(/^#{1,4}\s+/, "").replace(/\s+/g, " ").trim().toLowerCase();
+    const descLines = new Set(
+      postDesc
+        .split(/\r?\n/)
+        .map(normalizeLine)
+        .filter((l) => l.length >= 4)
+    );
+    const kept = [];
+    for (const rawLine of broadText.split(/\r?\n/)) {
+      const norm = normalizeLine(rawLine);
+      if (!norm || descLines.has(norm)) continue;
+      kept.push(rawLine.trim());
+    }
+    return kept.join("\n\n").trim();
+  }
+
   function extractPageContent() {
     const isDirectImage =
       Boolean(document.contentType && document.contentType.toLowerCase().startsWith("image/")) ||
       /\.(jpe?g|png|webp|gif|avif|bmp)$/i.test(location.pathname || "");
 
     const videoCtx = detectVideoContext();
+    const socialHost = getNormalizedSocialHost(location.href);
+    const isDedicatedSocialPost = isDedicatedSocialPostUrl(location.href);
     const activeDialog = videoCtx.dialogRoot || findActiveVisibleDialog();
-    const viewportOnly = Boolean(videoCtx.isSocialHost && !activeDialog);
+    const viewportOnly = Boolean(videoCtx.isSocialHost && !activeDialog && !isDedicatedSocialPost);
+    const includeComplementary = Boolean(socialHost && (activeDialog || isDedicatedSocialPost));
 
     const mainCandidate =
       activeDialog ||
@@ -571,24 +1038,92 @@
       document.querySelector("article") ||
       document.querySelector('[role="main"]');
 
-    let text = mainCandidate ? collectTextFromRoot(mainCandidate, { viewportOnly }) : "";
-    if (!activeDialog && text.length < 250 && document.body) {
-      text = collectTextFromRoot(document.body, { viewportOnly });
+    let socialPostDesc = "";
+    let focalRoots = [];
+    if (socialHost) {
+      focalRoots = getSocialFocalRoots(socialHost, {
+        activeDialog,
+        isDedicatedPost: isDedicatedSocialPost,
+        mainCandidate,
+      });
+      socialPostDesc = extractSocialPostDescription(socialHost, focalRoots, {
+        isDedicatedPost: isDedicatedSocialPost,
+      });
+    }
+
+    let text = "";
+    if (socialHost && isDedicatedSocialPost && !activeDialog) {
+      const broadChunks = [];
+      for (const r of focalRoots) {
+        const chunk = collectTextFromRoot(r, {
+          viewportOnly: false,
+          includeComplementary: true,
+          ignoreBanner: true,
+        });
+        if (chunk) broadChunks.push(chunk);
+      }
+      text = broadChunks.join("\n\n").trim();
+      if (text.length < 250 && document.body) {
+        text = collectTextFromRoot(document.body, {
+          viewportOnly: false,
+          includeComplementary: true,
+          ignoreBanner: true,
+        });
+      }
+    } else {
+      text = mainCandidate
+        ? collectTextFromRoot(mainCandidate, {
+            viewportOnly,
+            includeComplementary,
+            ignoreBanner: Boolean(socialHost),
+          })
+        : "";
+      if (!activeDialog && text.length < 250 && document.body) {
+        text = collectTextFromRoot(document.body, {
+          viewportOnly,
+          includeComplementary,
+          ignoreBanner: Boolean(socialHost),
+        });
+      }
     }
     text = cleanExtractedNoise(text);
+
+    if (socialHost && socialPostDesc) {
+      const remainder = stripOverlappingLines(text, socialPostDesc);
+      text = remainder ? `${socialPostDesc}\n\n${remainder}` : socialPostDesc;
+    }
+
     const meta = collectPageMetadata();
-    const metaParts = [];
-    if (meta.ogTitle && (!text || !text.toLowerCase().includes(meta.ogTitle.toLowerCase().slice(0, 40)))) {
-      metaParts.push(meta.ogTitle);
-    }
-    if (meta.ogDesc && (!text || !text.toLowerCase().includes(meta.ogDesc.toLowerCase().slice(0, 40)))) {
-      metaParts.push(meta.ogDesc);
-    }
-    if (meta.author && (!text || !text.toLowerCase().includes(meta.author.toLowerCase()))) {
-      metaParts.push(`Auteur : ${meta.author}`);
-    }
-    if (metaParts.length > 0) {
-      text = text ? `${metaParts.join(" — ")}\n\n${text}` : metaParts.join(" — ");
+    if (socialHost) {
+      // On social networks, og:title/og:description are often truncated 1-2 sentence previews;
+      // only use them as fallback when DOM extraction yielded almost nothing.
+      if (text.length < 40) {
+        const metaParts = [];
+        if (meta.ogTitle) metaParts.push(meta.ogTitle);
+        if (meta.ogDesc && (!meta.ogTitle || !meta.ogTitle.toLowerCase().includes(meta.ogDesc.toLowerCase().slice(0, 30)))) {
+          metaParts.push(meta.ogDesc);
+        }
+        if (meta.author) metaParts.push(`Auteur : ${meta.author}`);
+        if (metaParts.length > 0) {
+          text = text ? `${text}\n\n${metaParts.join(" — ")}` : metaParts.join(" — ");
+        }
+      } else if (meta.author && !text.toLowerCase().includes(meta.author.toLowerCase())) {
+        text = `${text}\n\nAuteur : ${meta.author}`;
+      }
+    } else {
+      const metaParts = [];
+      if (meta.ogTitle && (!text || !text.toLowerCase().includes(meta.ogTitle.toLowerCase().slice(0, 40)))) {
+        metaParts.push(meta.ogTitle);
+      }
+      if (meta.ogDesc && (!text || !text.toLowerCase().includes(meta.ogDesc.toLowerCase().slice(0, 40)))) {
+        metaParts.push(meta.ogDesc);
+      }
+      if (meta.author && (!text || !text.toLowerCase().includes(meta.author.toLowerCase()))) {
+        metaParts.push(`Auteur : ${meta.author}`);
+      }
+      if (metaParts.length > 0) {
+        text = text ? `${metaParts.join(" — ")}\n\n${text}` : metaParts.join(" — ");
+      }
     }
 
     const isVideoPage =
@@ -848,30 +1383,8 @@
   // -------------------------------------------------------------------------
   // Social Feed Video Play Capture (once per video when user clicks to play)
   // -------------------------------------------------------------------------
-  const SOCIAL_HOSTS = new Set([
-    "facebook.com",
-    "instagram.com",
-    "x.com",
-    "twitter.com",
-    "linkedin.com",
-    "tiktok.com",
-    "reddit.com",
-    "threads.net",
-    "threads.com",
-  ]);
   const capturedFeedVideos = new WeakSet();
   let lastSocialClickAt = 0;
-
-  function isSocialPageHost() {
-    let host = (location.hostname || "").toLowerCase();
-    for (const p of ["www.", "m.", "web.", "mobile.", "old."]) {
-      if (host.startsWith(p)) {
-        host = host.slice(p.length);
-        break;
-      }
-    }
-    return SOCIAL_HOSTS.has(host);
-  }
 
   function extractSocialCardInfo(video) {
     const card =
@@ -897,12 +1410,27 @@
       }
     }
 
-    const rawCardText = card ? (card.innerText || card.textContent || "") : "";
-    const cleanCardText = rawCardText
-      .replace(/[ \t]+/g, " ")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim()
-      .slice(0, 4000);
+    const socialHost = getNormalizedSocialHost(location.href);
+    const postDesc = card && socialHost ? extractSocialPostDescription(socialHost, [card]) : "";
+    const broadCardText = card
+      ? cleanExtractedNoise(
+          collectTextFromRoot(card, { viewportOnly: false, includeComplementary: true, ignoreBanner: true })
+        )
+      : "";
+    let cleanCardText = broadCardText;
+    if (postDesc) {
+      const remainder = stripOverlappingLines(broadCardText, postDesc);
+      cleanCardText = remainder ? `${postDesc}\n\n${remainder}` : postDesc;
+    }
+    if (!cleanCardText && card) {
+      const rawCardText = card.innerText || card.textContent || "";
+      cleanCardText = cleanExtractedNoise(
+        rawCardText.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim()
+      );
+    }
+    if (cleanCardText.length > MAX_TEXT_CHARS) {
+      cleanCardText = cleanCardText.slice(0, MAX_TEXT_CHARS).trim();
+    }
 
     const posterHint = video.getAttribute("poster") || "";
     const srcHint = video.currentSrc && !video.currentSrc.startsWith("blob:") ? video.currentSrc : "";
@@ -995,6 +1523,29 @@
     if (!message || !message.type) return false;
 
     if (message.type === "EXTRACT_PAGE") {
+      const socialHost = getNormalizedSocialHost(location.href);
+      if (socialHost) {
+        const videoCtx = detectVideoContext();
+        const activeDialog = videoCtx.dialogRoot || findActiveVisibleDialog();
+        const isDedicatedPost = isDedicatedSocialPostUrl(location.href);
+        const mainCandidate =
+          activeDialog ||
+          document.querySelector("main") ||
+          document.querySelector("article") ||
+          document.querySelector('[role="main"]');
+        const roots = getSocialFocalRoots(socialHost, {
+          activeDialog,
+          isDedicatedPost,
+          mainCandidate,
+        });
+        if (expandSocialPostMoreButtons(roots) > 0) {
+          setTimeout(() => {
+            if (tornDown || !isContextValid()) return;
+            sendResponse(extractPageContent());
+          }, 200);
+          return true;
+        }
+      }
       sendResponse(extractPageContent());
       return false;
     }

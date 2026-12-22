@@ -1028,7 +1028,7 @@ class LocalEngineManager:
                     ngl_layers,
                 ]
                 if slot == "embed":
-                    cmd.append("--embeddings")
+                    cmd.extend(["--embeddings", "-b", ctx_size, "-ub", ctx_size])
                 else:
                     cmd.extend(["--jinja", "--cache-reuse", "256"])
                 if mmproj_path is not None:

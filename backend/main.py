@@ -426,6 +426,52 @@ async def _run_embedding_job(rows: list[dict[str, Any]]) -> None:
         state.reindex.last_completed_at = datetime.now(timezone.utc).isoformat()
 
 
+async def _run_structure_all_job(
+    targets: list[dict[str, Any]], chat_model: str, chat_url: str
+) -> None:
+    state = get_state()
+    try:
+        for idx, cap in enumerate(targets):
+            title = cap.get("title") or cap.get("url") or ""
+            url = cap.get("url") or ""
+            full_text = cap.get("full_text") or ""
+            structured = await structure_page_text_llm(
+                chat_url,
+                chat_model,
+                title,
+                url,
+                full_text,
+                fast_mode=state.config.fast_ai_mode,
+            )
+            if structured:
+                block = _format_structured_block(structured)
+                created_date = str(cap.get("created_at") or "")[:10] or datetime.now(
+                    timezone.utc
+                ).strftime("%Y-%m-%d")
+                embed_input = build_chunk_embed_text(
+                    title=title,
+                    domain=cap.get("domain") or extract_domain(url),
+                    created_at=created_date,
+                    chunk_text_val=block,
+                )
+                vec = await _embed_single(state, embed_input)
+                state.db.add_structured_summary_to_capture(
+                    int(cap["id"]),
+                    block,
+                    vec,
+                    state.config.embedding_model if vec is not None else None,
+                )
+            else:
+                state.reindex.errors += 1
+                state.reindex.last_error = f"Échec de structuration LLM pour capture #{cap['id']}."
+
+            state.reindex.done = idx + 1
+            await asyncio.sleep(0)
+    finally:
+        state.reindex.running = False
+        state.reindex.last_completed_at = datetime.now(timezone.utc).isoformat()
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -507,6 +553,8 @@ async def _run_vlm_enrich_job(targets: list[dict[str, Any]], vlm_model: str, vlm
                 cap["url"],
                 vlm_model,
                 fast_mode=state.config.fast_ai_mode,
+                context_text=cap.get("full_text") or "",
+                is_video=(cap.get("source_type") == "video" or is_video_url(cap.get("url") or "")),
             )
             if desc:
                 vec = await _embed_single(
@@ -530,11 +578,92 @@ async def _run_vlm_enrich_job(targets: list[dict[str, Any]], vlm_model: str, vlm
         state.reindex.last_completed_at = datetime.now(timezone.utc).isoformat()
 
 
+async def _run_structure_all_job(
+    targets: list[dict[str, Any]], chat_model: str, chat_url: str
+) -> None:
+    state = get_state()
+    try:
+        for idx, cap in enumerate(targets):
+            title = cap.get("title") or cap.get("url") or ""
+            url = cap.get("url") or ""
+            full_text = cap.get("full_text") or ""
+            structured = await structure_page_text_llm(
+                chat_url,
+                chat_model,
+                title,
+                url,
+                full_text,
+                fast_mode=state.config.fast_ai_mode,
+            )
+            if structured:
+                block = _format_structured_block(structured)
+                created_date = str(cap.get("created_at") or "")[:10] or datetime.now(
+                    timezone.utc
+                ).strftime("%Y-%m-%d")
+                embed_input = build_chunk_embed_text(
+                    title=title,
+                    domain=cap.get("domain") or extract_domain(url),
+                    created_at=created_date,
+                    chunk_text_val=block,
+                )
+                vec = await _embed_single(state, embed_input)
+                state.db.add_structured_summary_to_capture(
+                    int(cap["id"]),
+                    block,
+                    vec,
+                    state.config.embedding_model if vec is not None else None,
+                )
+            else:
+                state.reindex.errors += 1
+                state.reindex.last_error = f"Échec de structuration LLM pour capture #{cap['id']}."
+
+            state.reindex.done = idx + 1
+            await asyncio.sleep(0)
+    finally:
+        state.reindex.running = False
+        state.reindex.last_completed_at = datetime.now(timezone.utc).isoformat()
+
+
 def _format_vlm_block(vlm_desc: str) -> str:
     clean = (vlm_desc or "").strip()
     if not clean:
         return ""
     return clean if "[Description visuelle]" in clean else f"[Description visuelle] {clean}"
+
+
+def _format_structured_block(structured: str) -> str:
+    clean = (structured or "").strip()
+    if not clean:
+        return ""
+    if clean.startswith("[Synthèse structurée]"):
+        return clean
+    return f"[Synthèse structurée]\n{clean}"
+
+
+async def _maybe_structure_text(
+    state: AppState, title: str, url: str, text: str
+) -> str | None:
+    if (
+        not state.config.ai_structuring_enabled
+        or len((text or "").strip()) < 60
+        or text.lstrip().startswith("[Synthèse structurée]")
+    ):
+        return None
+    try:
+        chat_url, chat_model, _ = await _resolve_chat_endpoint(state)
+    except LocalEngineError:
+        return None
+    if not chat_url or not chat_model:
+        return None
+    structured = await structure_page_text_llm(
+        chat_url,
+        chat_model,
+        title or url,
+        url,
+        text,
+        fast_mode=state.config.fast_ai_mode,
+    )
+    return _format_structured_block(structured) if structured else None
 
 
 async def _extract_pdf_text_from_url(url: str) -> tuple[str, str] | None:
@@ -826,6 +955,8 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
                         payload.url,
                         vlm_model,
                         fast_mode=state.config.fast_ai_mode,
+                        context_text=clean_text,
+                        is_video=is_video_target,
                     )
                     if vlm_desc:
                         vec = await _embed_single(
@@ -864,6 +995,8 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
                 payload.url,
                 vlm_model,
                 fast_mode=state.config.fast_ai_mode,
+                context_text=clean_text,
+                is_video=is_video_target,
             )
             if vlm_desc:
                 vlm_used = True
@@ -876,26 +1009,14 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
         if embed_warmup_task is not None:
             await asyncio.gather(embed_warmup_task, return_exceptions=True)
 
-    if (
-        state.config.ai_structuring_enabled
-        and len(clean_text) >= 60
-        and not clean_text.lstrip().startswith("[Synthèse structurée]")
-    ):
-        try:
-            chat_url, chat_model, _ = await _resolve_chat_endpoint(state)
-        except LocalEngineError:
-            chat_url, chat_model = "", ""
-        if chat_url and chat_model:
-            structured = await structure_page_text_llm(
-                chat_url,
-                chat_model,
-                effective_title or payload.url,
-                payload.url,
-                clean_text,
-                fast_mode=state.config.fast_ai_mode,
-            )
-            if structured:
-                clean_text = f"[Synthèse structurée]\n{structured}\n\n{clean_text}"
+    structured_block = await _maybe_structure_text(
+        state,
+        effective_title or payload.url,
+        payload.url,
+        clean_text,
+    )
+    if structured_block:
+        clean_text = f"{structured_block}\n\n{clean_text}"
 
     raw_chunks = chunk_text(clean_text) if clean_text else [effective_title or payload.url]
     if not raw_chunks:
@@ -1018,7 +1139,28 @@ async def youtube_check(payload: YouTubeCheckRequest) -> dict[str, Any]:
             "video_id": payload.video_id,
         }
 
-    yt_chunks = transcript_data["chunks"]
+    yt_url = f"https://www.youtube.com/watch?v={payload.video_id}"
+    yt_title = payload.title or f"YouTube ({payload.video_id})"
+    yt_full_text = transcript_data["full_text"]
+    yt_chunks = list(transcript_data["chunks"])
+
+    structured_block = await _maybe_structure_text(
+        state,
+        yt_title,
+        yt_url,
+        yt_full_text,
+    )
+    if structured_block:
+        yt_full_text = f"{structured_block}\n\n{yt_full_text}".strip()
+        yt_chunks.insert(
+            0,
+            {
+                "chunk_text": structured_block,
+                "start_time": 0,
+                "deep_link": yt_url,
+            },
+        )
+
     now_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     embed_inputs = [
         build_chunk_embed_text(
@@ -1054,9 +1196,9 @@ async def youtube_check(payload: YouTubeCheckRequest) -> dict[str, Any]:
     c_hash = hashlib.sha256(f"yt_transcript::{payload.video_id}".encode()).hexdigest()
     stored = state.db.insert_capture_with_chunks(
         source_type="youtube_transcript",
-        url=f"https://www.youtube.com/watch?v={payload.video_id}",
-        title=payload.title or f"YouTube ({payload.video_id})",
-        full_text=transcript_data["full_text"],
+        url=yt_url,
+        title=yt_title,
+        full_text=yt_full_text,
         chunks_data=chunks_data,
         video_id=payload.video_id,
         timestamp_sec=0,
@@ -1606,6 +1748,8 @@ async def analyze_single_capture_vlm(capture_id: int) -> dict[str, Any]:
         cap.get("url") or "",
         vlm_model,
         fast_mode=state.config.fast_ai_mode,
+        context_text=cap.get("full_text") or "",
+        is_video=(cap.get("source_type") == "video" or is_video_url(cap.get("url") or "")),
     )
     if not desc:
         raise HTTPException(
@@ -1724,6 +1868,40 @@ async def trigger_vlm_enrich() -> dict[str, Any]:
     state.reindex.errors = 0
     state.reindex.last_error = None
     state.reindex_task = asyncio.create_task(_run_vlm_enrich_job(targets, vlm_model, vlm_url))
+    return {"status": "started", "reindex": state.reindex.to_dict()}
+
+
+@app.post("/api/structure-all")
+async def trigger_structure_all() -> dict[str, Any]:
+    state = get_state()
+    if state.reindex.running:
+        return {"status": "already_running", "reindex": state.reindex.to_dict()}
+
+    try:
+        chat_url, chat_model, _ = await _resolve_chat_endpoint(state)
+    except LocalEngineError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    if not chat_model or not chat_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Aucun modèle Chat/LLM actif. Téléchargez un modèle dans le gestionnaire ou démarrez LM Studio.",
+        )
+
+    targets = state.db.get_captures_needing_structuring(limit=500)
+    if not targets:
+        return {"status": "nothing_to_do", "reindex": state.reindex.to_dict()}
+
+    state.reindex.running = True
+    state.reindex.mode = "structure"
+    state.reindex.done = 0
+    state.reindex.total = len(targets)
+    state.reindex.current_model = chat_model
+    state.reindex.errors = 0
+    state.reindex.last_error = None
+    state.reindex_task = asyncio.create_task(
+        _run_structure_all_job(targets, chat_model, chat_url)
+    )
     return {"status": "started", "reindex": state.reindex.to_dict()}
 
 

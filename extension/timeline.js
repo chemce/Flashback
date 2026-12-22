@@ -42,6 +42,7 @@
     lmStatusPill: $("lmStatusPill"),
     lmDot: $("lmDot"),
     lmStatusText: $("lmStatusText"),
+    refreshCapturesBtn: $("refreshCapturesBtn"),
     togglePauseBtn: $("togglePauseBtn"),
     togglePauseLabel: $("togglePauseLabel"),
 
@@ -151,6 +152,7 @@
     settingExcludedDomains: $("settingExcludedDomains"),
     saveSettingsBtn: $("saveSettingsBtn"),
     settingsReindexBtn: $("settingsReindexBtn"),
+    settingsStructureAllBtn: $("settingsStructureAllBtn"),
     manualPurgeBtn: $("manualPurgeBtn"),
     dedupYoutubeBtn: $("dedupYoutubeBtn"),
     settingsFeedback: $("settingsFeedback"),
@@ -1693,6 +1695,7 @@
       reindex: "Ré-indexation de la base",
       pending: "Indexation des éléments en attente",
       vlm: "Analyse visuelle VLM",
+      structure: "Structuration IA de la base",
     };
     el.progressLabel.textContent = modeNames[status.mode] || "Traitement en cours...";
     el.progressNumbers.textContent = `${done} / ${status.total || 0}`;
@@ -2102,12 +2105,29 @@
       loadTimeline(true);
     });
 
+    el.refreshCapturesBtn?.addEventListener("click", async () => {
+      el.refreshCapturesBtn.disabled = true;
+      try {
+        await Promise.all([refreshHealth(), refreshHistogram()]);
+        await runCurrentViewQuery();
+        showToast("Liste actualisée.");
+      } finally {
+        el.refreshCapturesBtn.disabled = false;
+      }
+    });
+
     el.bannerReindexBtn.addEventListener("click", () =>
       triggerBackgroundJob("/api/reindex", "Ré-indexation complète démarrée...")
     );
     el.settingsReindexBtn.addEventListener("click", () =>
       triggerBackgroundJob("/api/reindex", "Ré-indexation complète démarrée...")
     );
+    el.settingsStructureAllBtn?.addEventListener("click", async () => {
+      await triggerBackgroundJob(
+        "/api/structure-all",
+        "Structuration IA de toute la base démarrée..."
+      );
+    });
     el.embedPendingBtn.addEventListener("click", () =>
       triggerBackgroundJob("/api/embed-pending", "Indexation des captures en attente lancée...")
     );

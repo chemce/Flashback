@@ -1579,6 +1579,25 @@ textarea:focus-visible {
   background: var(--primary-soft);
 }
 
+.dev-heading-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--primary);
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+}
+
 .app-footer {
   border-top: 1px solid var(--border);
   background: var(--surface);
@@ -1595,6 +1614,18 @@ textarea:focus-visible {
   flex-wrap: wrap;
 }
 
+.app-footer-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--text);
+}
+
+.app-footer-sep {
+  color: var(--text-muted);
+}
+
 .app-footer-links {
   display: flex;
   align-items: center;
@@ -1602,14 +1633,25 @@ textarea:focus-visible {
   flex-wrap: wrap;
 }
 
-.app-footer-links a {
-  color: var(--primary);
+.footer-pill-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
   text-decoration: none;
   font-weight: 500;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
 
-.app-footer-links a:hover {
-  text-decoration: underline;
+.footer-pill-link:hover {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--primary);
+  text-decoration: none;
 }
 
 /* Status Pill Button & Built-in Model Manager */
