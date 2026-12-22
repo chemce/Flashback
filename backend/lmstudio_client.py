@@ -779,8 +779,9 @@ async def structure_page_text_llm(
     text: str,
     *,
     fast_mode: bool = True,
+    include_cleaned_text: bool = True,
 ) -> str | None:
-    """Optionally structure captured page text into title, description, and context using local LLM."""
+    """Structure captured page text (and optionally clean superfluous UI noise) using local LLM."""
     raw_text = (text or "").strip()
     if len(raw_text) > 3500:
         excerpt = f"{raw_text[:2700].rstrip()}\n...\n{raw_text[-700:].lstrip()}"
@@ -788,29 +789,48 @@ async def structure_page_text_llm(
         excerpt = raw_text
     if not base_url or not model or len(excerpt) < 60:
         return None
-    prompt = (
-        f"Page : {title or url}\nURL : {url}\n\n"
-        f"Texte extrait :\n{excerpt}\n\n"
-        "Extrais l'essentiel en français (sans inventer d'information et sans bloc Markdown), au format strict :\n"
-        "• Sujet / Titre : <1 phrase courte sur le sujet principal et la thématique centrale>\n"
-        "• Contexte global : <1 à 2 phrases situant le domaine principal et la thématique globale du contenu "
-        "(ex. jeu vidéo, développement logiciel, actualité, tutoriel, etc.)>\n"
-        "• Description : <1 à 2 phrases résumant le contenu réel en lien avec le thème central>\n"
-        "• Contexte & Mots-clés : <12 à 20 mots-clés et expressions riches, en commençant OBLIGATOIREMENT par le "
-        "contexte global et le domaine principal, suivis des thèmes, concepts, noms et outils clés>"
-    )
+    if include_cleaned_text:
+        prompt = (
+            f"Page : {title or url}\nURL : {url}\n\n"
+            f"Texte extrait :\n{excerpt}\n\n"
+            "Extrais l'essentiel dans la MÊME LANGUE que le texte source (conserve strictement la langue d'origine, "
+            "ne traduis pas ; sans inventer d'information et sans bloc Markdown), au format strict :\n"
+            "[Synthèse structurée]\n"
+            "• Sujet / Titre : <1 phrase courte dans la langue d'origine sur le sujet principal et la thématique centrale>\n"
+            "• Contexte global : <1 à 2 phrases dans la langue d'origine situant le domaine principal et la thématique globale>\n"
+            "• Description : <1 à 2 phrases dans la langue d'origine résumant le contenu réel en lien avec le thème central>\n"
+            "• Contexte & Mots-clés : <12 à 20 mots-clés et expressions riches dans la langue d'origine, en commençant "
+            "OBLIGATOIREMENT par le contexte global et le domaine principal, suivis des thèmes, concepts, noms et outils clés>\n\n"
+            "[Texte nettoyé]\n"
+            "<restitue uniquement le texte utile et rédactionnel (titres principaux, descriptions, articles, README, explications) "
+            "dans sa langue d'origine, en SUPPRIMANT IMPÉRATIVEMENT : likes, vues, compteurs, dates (ex. « Dec 22, 2026 », « il y a 1 j »), "
+            "commentaires, listes de fichiers/dossiers de dépôt (.github, .cargo, Cargo.toml, etc.), messages de commits isolés, "
+            "boutons (Fork, Star, Add file, Public) et menus d'interface>"
+        )
+    else:
+        prompt = (
+            f"Page : {title or url}\nURL : {url}\n\n"
+            f"Texte extrait :\n{excerpt}\n\n"
+            "Extrais l'essentiel dans la MÊME LANGUE que le texte source (conserve strictement la langue d'origine, "
+            "ne traduis pas ; sans inventer d'information et sans bloc Markdown), au format strict :\n"
+            "• Sujet / Titre : <1 phrase courte dans la langue d'origine sur le sujet principal et la thématique centrale>\n"
+            "• Contexte global : <1 à 2 phrases dans la langue d'origine situant le domaine principal et la thématique globale>\n"
+            "• Description : <1 à 2 phrases dans la langue d'origine résumant le contenu réel en lien avec le thème central>\n"
+            "• Contexte & Mots-clés : <12 à 20 mots-clés et expressions riches dans la langue d'origine, en commençant "
+            "OBLIGATOIREMENT par le contexte global et le domaine principal, suivis des thèmes, concepts, noms et outils clés>"
+        )
     try:
         out = await chat_completion(
             base_url,
             [{"role": "user", "content": prompt}],
             model,
             temperature=0.1,
-            max_tokens=900 if is_reasoning_model(model) else 450,
-            timeout=35.0,
+            max_tokens=900,
+            timeout=45.0 if include_cleaned_text else 35.0,
             fast_mode=fast_mode,
         )
         clean = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", (out or "").strip()).strip()
-        if clean.startswith("[Synthèse structurée]"):
+        if clean.startswith("[Synthèse structurée]") and not include_cleaned_text:
             clean = clean[len("[Synthèse structurée]") :].lstrip()
         return clean or None
     except LMStudioError:

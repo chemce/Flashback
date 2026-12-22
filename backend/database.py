@@ -357,6 +357,9 @@ _UI_NOISE_LINES = frozenset(
         "écrire un commentaire...", "écrire un commentaire…",
         "write a comment", "write a comment...", "write a comment…",
         "toutes les réactions :", "all reactions:",
+        "name", "last commit message", "last commit date", "folders and files", "history",
+        "public", "private", "add file", "latest commit", "go to file", "code", "issues",
+        "pull requests", "actions", "projects", "security", "insights", "star", "fork", "watch",
     }
 )
 
@@ -387,7 +390,23 @@ def clean_noise_text(raw_text: str) -> str:
         if re.fullmatch(r"[+]?\d+(?:[.,]\d+)?\s*[kKmMbB]?", without_heading):
             continue
         if re.fullmatch(
-            r"\d+(?:[.,]\d+)?\s*[kKmMbB]?\s*(?:commentaires?|partages?|vues?|réactions?|comments?|shares?|views?|reactions?|likes?)",
+            r"\d+(?:[.,]\d+)?\s*[kKmMbB]?\s*(?:commentaires?|partages?|vues?|réactions?|comments?|shares?|views?|reactions?|likes?|commits?|stars?|forks?)",
+            without_heading,
+            flags=re.IGNORECASE,
+        ):
+            continue
+        if re.fullmatch(r"(?:fork|star|watch)\s*\(\s*[\d.,]+\s*[kKmMbB]?\s*\)", without_heading, flags=re.IGNORECASE):
+            continue
+        if re.fullmatch(r"\d+\s+branch(?:es)?\s+\d+\s+tags?", without_heading, flags=re.IGNORECASE):
+            continue
+        if re.fullmatch(
+            r"(?:[0-9a-f]{7,40}\s*[·•]\s*)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}",
+            without_heading,
+            flags=re.IGNORECASE,
+        ):
+            continue
+        if re.fullmatch(
+            r"(?:\d+(?:[.,]\d+)?\s*[kKmMbB]?\s*(?:vues?|views?)?\s*[·•]?\s*)?(?:il y a\s+\d+\s*(?:j|h|m|min|s|sem|mois|an|ans)\.?|\d+\s*(?:days?|hours?|minutes?|seconds?|weeks?|months?|years?)\s+ago)\s*[·•]?",
             without_heading,
             flags=re.IGNORECASE,
         ):
@@ -551,8 +570,38 @@ def _extract_query_tokens(raw_query: str) -> list[str]:
     return (significant or unique)[:8]
 
 
+def _is_arabic_token(tok: str) -> bool:
+    return any("\u0600" <= ch <= "\u06ff" for ch in tok)
+
+
+def _arabic_al_stem(tok: str) -> str:
+    """Strip leading Arabic definite article 'ال' when at least 2 chars remain."""
+    if len(tok) >= 4 and tok.startswith("ال"):
+        return tok[2:]
+    return tok
+
+
+def _token_variants(tok: str) -> list[str]:
+    """Return morphological variants (French -s/-x and Arabic 'ال' definite article)."""
+    variants = [tok]
+    if _is_arabic_token(tok):
+        stem = _arabic_al_stem(tok)
+        if stem != tok:
+            variants.append(stem)
+        elif len(tok) >= 2:
+            variants.append(f"ال{tok}")
+    elif len(tok) >= 4 and tok.endswith(("s", "x")):
+        stem = tok[:-1]
+        if len(stem) >= 3:
+            variants.append(stem)
+    return list(dict.fromkeys(variants))
+
+
 def _token_inflection_pattern(tok: str) -> str:
-    """Build a regex matching exact token or common French singular/plural (-s/-x) inflections."""
+    """Build a regex matching exact token, French -s/-x, or Arabic 'ال' inflections."""
+    if _is_arabic_token(tok):
+        stem = _arabic_al_stem(tok)
+        return rf"(?<!\w)(?:ال)?{re.escape(stem)}(?!\w)"
     if len(tok) >= 4:
         stem = tok[:-1] if tok.endswith(("s", "x")) else tok
         if len(stem) >= 3:
@@ -568,14 +617,29 @@ def _build_fts_queries(raw_query: str) -> tuple[str, str]:
     and_parts: list[str] = []
     or_parts: list[str] = []
     for tok in unique_tokens:
-        if len(tok) >= 4 and tok.endswith(("s", "x")):
-            stem = tok[:-1]
-            and_parts.append(f'("{tok}"* OR "{stem}"*)')
-            or_parts.extend([f'"{tok}"*', f'"{stem}"*'])
+        variants = _token_variants(tok)
+        if len(variants) > 1:
+            joined = " OR ".join(f'"{v}"*' for v in variants)
+            and_parts.append(f"({joined})")
+            or_parts.extend(f'"{v}"*' for v in variants)
         else:
             and_parts.append(f'"{tok}"*')
             or_parts.append(f'"{tok}"*')
     return " AND ".join(and_parts), " OR ".join(dict.fromkeys(or_parts))
+
+
+def _build_flexible_phrase_pattern(folded_q: str) -> str:
+    """Match folded phrase while allowing Arabic 'ال' prefix variation on each word."""
+    words = [w for w in folded_q.split() if w]
+    if not words:
+        return ""
+    if not any(_is_arabic_token(w) for w in words):
+        return rf"(?<!\w){re.escape(folded_q)}(?!\w)"
+    parts = [
+        rf"(?:ال)?{re.escape(_arabic_al_stem(w))}" if _is_arabic_token(w) else re.escape(w)
+        for w in words
+    ]
+    return rf"(?<!\w){r'\s+'.join(parts)}(?!\w)"
 
 
 def _compute_lexical_match(
@@ -592,8 +656,9 @@ def _compute_lexical_match(
     folded_body = _fold_accents(chunk_text)
     combined_meta = f"{folded_title} {folded_domain}"
 
-    phrase_in_title = bool(re.search(rf"(?<!\w){re.escape(folded_q)}(?!\w)", combined_meta))
-    phrase_in_body = bool(re.search(rf"(?<!\w){re.escape(folded_q)}(?!\w)", folded_body))
+    phrase_pat = _build_flexible_phrase_pattern(folded_q)
+    phrase_in_title = bool(phrase_pat and re.search(phrase_pat, combined_meta))
+    phrase_in_body = bool(phrase_pat and re.search(phrase_pat, folded_body))
 
     title_hits = 0
     total_hits = 0
@@ -651,6 +716,13 @@ def _fuzzy_match_tokens(
             scores.append(1.0)
             matched_words.append(q_tok)
             continue
+
+        if _is_arabic_token(q_tok):
+            al_alt = next((v for v in _token_variants(q_tok) if v != q_tok and v in doc_word_set), None)
+            if al_alt:
+                scores.append(0.96)
+                matched_words.append(al_alt)
+                continue
 
         best_tok_score = 0.0
         best_word = ""
@@ -715,7 +787,7 @@ def _build_centered_snippet(
                 folded_pos = m.start()
         if folded_pos < 0:
             for tok in tokens:
-                m = re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", folded_clean)
+                m = re.search(_token_inflection_pattern(tok), folded_clean)
                 if m:
                     folded_pos = m.start()
                     break
@@ -1140,8 +1212,11 @@ class FlashbackDB:
         structured_block: str,
         vec: np.ndarray | None,
         embedding_model: str | None,
+        *,
+        replace_with_cleaned: bool = False,
+        cleaned_chunks: list[dict[str, Any]] | None = None,
     ) -> bool:
-        """Prepend [Synthèse structurée] to an existing capture and index it as chunk 0."""
+        """Apply [Synthèse structurée] (and optional cleaned text) to an existing capture."""
         clean_block = (structured_block or "").strip()
         if not clean_block:
             return False
@@ -1157,7 +1232,11 @@ class FlashbackDB:
             if existing_full.lstrip().startswith("[Synthèse structurée]"):
                 return False
 
-            new_full_text = f"{clean_block}\n\n{existing_full}".strip() if existing_full else clean_block
+            if replace_with_cleaned:
+                new_full_text = clean_block
+            else:
+                new_full_text = f"{clean_block}\n\n{existing_full}".strip() if existing_full else clean_block
+
             self._conn.execute(
                 "UPDATE captures SET full_text = ? WHERE id = ?",
                 (new_full_text, capture_id),
@@ -1165,40 +1244,76 @@ class FlashbackDB:
             if row["text_path"]:
                 self.save_text_file(row["text_path"], new_full_text)
 
-            self._conn.execute(
-                "UPDATE chunks SET chunk_index = chunk_index + 1 WHERE capture_id = ?",
-                (capture_id,),
-            )
-
-            emb_blob = vec.astype(np.float32).tobytes() if vec is not None else None
-            emb_dim = int(vec.shape[0]) if vec is not None else None
-            emb_model_used = embedding_model if vec is not None else None
-            pending = 0 if vec is not None else 1
-
             cur = self._conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO chunks (
-                    capture_id, chunk_index, chunk_text, start_time, deep_link,
-                    embedding, embedding_model, embedding_dim, pending_embedding
-                ) VALUES (?, 0, ?, NULL, ?, ?, ?, ?, ?)
-                """,
-                (
-                    capture_id,
-                    clean_block,
-                    row["url"],
-                    emb_blob,
-                    emb_model_used,
-                    emb_dim,
-                    pending,
-                ),
-            )
-            chunk_id = int(cur.lastrowid)
-            if self._fts_enabled:
-                cur.execute(
-                    "INSERT INTO chunks_fts (chunk_id, capture_id, title, domain, chunk_text) VALUES (?, ?, ?, ?, ?)",
-                    (chunk_id, capture_id, row["title"] or "", row["domain"] or "", clean_block),
+            if replace_with_cleaned and cleaned_chunks:
+                if self._fts_enabled:
+                    cur.execute("DELETE FROM chunks_fts WHERE capture_id = ?", (capture_id,))
+                cur.execute("DELETE FROM chunks WHERE capture_id = ?", (capture_id,))
+                for idx, ch in enumerate(cleaned_chunks):
+                    ch_vec = ch.get("embedding")
+                    emb_blob = ch_vec.astype(np.float32).tobytes() if ch_vec is not None else None
+                    emb_dim = int(ch_vec.shape[0]) if ch_vec is not None else None
+                    emb_model_used = embedding_model if ch_vec is not None else None
+                    pending = 0 if ch_vec is not None else 1
+                    ch_text = str(ch.get("chunk_text") or "").strip()
+                    if not ch_text:
+                        continue
+                    cur.execute(
+                        """
+                        INSERT INTO chunks (
+                            capture_id, chunk_index, chunk_text, start_time, deep_link,
+                            embedding, embedding_model, embedding_dim, pending_embedding
+                        ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            capture_id,
+                            idx,
+                            ch_text,
+                            row["url"],
+                            emb_blob,
+                            emb_model_used,
+                            emb_dim,
+                            pending,
+                        ),
+                    )
+                    chunk_id = int(cur.lastrowid)
+                    if self._fts_enabled:
+                        cur.execute(
+                            "INSERT INTO chunks_fts (chunk_id, capture_id, title, domain, chunk_text) VALUES (?, ?, ?, ?, ?)",
+                            (chunk_id, capture_id, row["title"] or "", row["domain"] or "", ch_text),
+                        )
+            else:
+                self._conn.execute(
+                    "UPDATE chunks SET chunk_index = chunk_index + 1 WHERE capture_id = ?",
+                    (capture_id,),
                 )
+                emb_blob = vec.astype(np.float32).tobytes() if vec is not None else None
+                emb_dim = int(vec.shape[0]) if vec is not None else None
+                emb_model_used = embedding_model if vec is not None else None
+                pending = 0 if vec is not None else 1
+                cur.execute(
+                    """
+                    INSERT INTO chunks (
+                        capture_id, chunk_index, chunk_text, start_time, deep_link,
+                        embedding, embedding_model, embedding_dim, pending_embedding
+                    ) VALUES (?, 0, ?, NULL, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        capture_id,
+                        clean_block,
+                        row["url"],
+                        emb_blob,
+                        emb_model_used,
+                        emb_dim,
+                        pending,
+                    ),
+                )
+                chunk_id = int(cur.lastrowid)
+                if self._fts_enabled:
+                    cur.execute(
+                        "INSERT INTO chunks_fts (chunk_id, capture_id, title, domain, chunk_text) VALUES (?, ?, ?, ?, ?)",
+                        (chunk_id, capture_id, row["title"] or "", row["domain"] or "", clean_block),
+                    )
             self._conn.commit()
             self._invalidate_vec_cache()
             return True

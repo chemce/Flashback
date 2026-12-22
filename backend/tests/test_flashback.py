@@ -1964,10 +1964,12 @@ def test_performance_optimizations_cache_and_smart_gating(client):
     state = main.get_state()
     assert len(state.db._vec_cache) == 0
 
-    # 3. With multilingual embedder (bge-m3) and strong semantic hit, skip LLM expansion even with Arabic in DB
+    # 3. With multiple languages in DB, LLM query expansion runs to translate queries across languages
     with (
         patch("main.get_single_embedding", new=AsyncMock(return_value=vec)),
-        patch("main.expand_query_multilingual", new=AsyncMock()) as mock_exp,
+        patch("main.list_models", return_value={"connected": True, "models": ["qwen3-8b"], "error": None}),
+        patch("main.expand_query_multilingual", new=AsyncMock(return_value=["local artificial intelligence", "الذكاء الاصطناعي المحلي"])) as mock_exp,
+        patch("main._embed_batch", new=AsyncMock(return_value=([vec, vec], "bge-m3"))),
     ):
         s_resp = test_client.post(
             "/api/search",
@@ -1975,7 +1977,7 @@ def test_performance_optimizations_cache_and_smart_gating(client):
         )
         assert s_resp.status_code == 200
         assert len(s_resp.json()["results"]) >= 1
-        mock_exp.assert_not_called()
+        mock_exp.assert_called_once()
 
     assert ("bge-m3", 4) in state.db._vec_cache
     test_client.post("/api/reset")
@@ -2508,7 +2510,7 @@ def test_vlm_video_global_context_and_rich_keywords(client):
     assert "de la vidéo" in captured_prompts[-1]
     assert "• Contexte global :" in captured_prompts[-1]
 
-    # 5. structure_page_text_llm includes Contexte global and 12-20 keywords
+    # 5. structure_page_text_llm includes Contexte global and 12-20 keywords in original language
     with patch("lmstudio_client.chat_completion", side_effect=fake_chat):
         asyncio.run(
             lmstudio_client.structure_page_text_llm(
@@ -2521,6 +2523,8 @@ def test_vlm_video_global_context_and_rich_keywords(client):
         )
     assert "• Contexte global :" in captured_prompts[-1]
     assert "12 à 20 mots-clés" in captured_prompts[-1]
+    assert "MÊME LANGUE" in captured_prompts[-1]
+    assert "MÊME LANGUE" in captured_prompts[-1]
 
 
 def test_embed_ubatch_flag_and_http_400_fallback(tmp_path: Path):
@@ -2835,6 +2839,151 @@ def test_search_singular_plural_and_typo_with_existing_exact_hits(client):
         # 3. Typo "servuer" finds "serveurs" / "serveur" via fuzzy matching
         s_typo = test_client.post("/api/search", json={"query": "servuer", "multilingual": False}).json()
         assert any(r["capture_id"] == vid_id for r in s_typo["results"])
+
+
+def test_ai_structuring_cleans_noise_and_replaces_raw_text(client):
+    test_client, _storage = client
+    vec = np.ones(4, dtype=np.float32)
+
+    # 1. clean_noise_text immediately strips YouTube view+date lines and GitHub table headers
+    raw_yt_github = (
+        "6,3 k il y a 1 j\n"
+        "### Claude Code gratuit et illimité (tourne sur votre ordinateur)\n"
+        "Cedric Oden IA\n"
+        "203 k il y a 1 m.\n"
+        "Name\n"
+        "Last commit message\n"
+        "Last commit date\n"
+        "7 Commits\n"
+        "Folders and files\n"
+        "backend"
+    )
+    cleaned_immediate = database.clean_noise_text(raw_yt_github)
+    assert "6,3 k il y a 1 j" not in cleaned_immediate
+    assert "203 k il y a 1 m." not in cleaned_immediate
+    assert "Last commit message" not in cleaned_immediate
+    assert "7 Commits" not in cleaned_immediate
+    assert "Claude Code gratuit et illimité" in cleaned_immediate
+
+    # 2. Batch /api/structure-all replaces noisy raw text with [Texte nettoyé] while keeping [Description visuelle]
+    with patch("main.get_embeddings", new=AsyncMock(return_value=[vec])):
+        cap = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://www.youtube.com/",
+                "title": "YouTube",
+                "text": "123 likes\n\n### Claude Code gratuit et illimité\n\nCedric Oden IA\n\nSuper commentaire inutile",
+            },
+        )
+    assert cap.status_code == 200
+    cid = cap.json()["capture_id"]
+
+    llm_cleaned = (
+        "[Synthèse structurée]\n"
+        "• Sujet / Titre : Vidéos IA et programmation locale\n"
+        "• Contexte global : Fil YouTube consacré au développement et à l'IA locale.\n"
+        "• Description : Sélection de vidéos sur Claude Code.\n"
+        "• Contexte & Mots-clés : IA, programmation, YouTube, Claude Code\n\n"
+        "[Texte nettoyé]\n"
+        "### Claude Code gratuit et illimité — Cedric Oden IA"
+    )
+    with (
+        patch("main.list_models", return_value={"connected": True, "models": ["LFM3-VL-2B"], "error": None}),
+        patch("main.structure_page_text_llm", new=AsyncMock(return_value=llm_cleaned)),
+        patch("main.get_embeddings", new=AsyncMock(return_value=[vec])),
+    ):
+        r = test_client.post("/api/structure-all")
+        assert r.status_code == 200
+        for _ in range(30):
+            st = test_client.get("/api/reindex/status").json()
+            if not st["running"]:
+                break
+            time.sleep(0.05)
+
+    det = test_client.get(f"/api/captures/{cid}").json()
+    assert "[Texte nettoyé]" in det["full_text"]
+    assert "Claude Code gratuit et illimité" in det["full_text"]
+    assert "Super commentaire inutile" not in det["full_text"]
+    assert "123 likes" not in det["full_text"]
+
+
+def test_youtube_transcript_prefers_original_spoken_language():
+    import youtube_handler
+
+    class FakeTrack:
+        def __init__(self, lang: str, is_generated: bool, text: str):
+            self.language_code = lang
+            self.is_generated = is_generated
+            self._text = text
+
+        def fetch(self):
+            return [{"text": self._text, "start": 0.0}]
+
+    class FakeList(list):
+        def find_transcript(self, langs):
+            for lang in langs:
+                for t in self:
+                    if t.language_code == lang:
+                        return t
+            raise Exception("not found")
+
+    # Video spoken in Arabic (ASR 'ar') also having an English track ('en') -> picks Arabic!
+    fake_tracks = FakeList(
+        [
+            FakeTrack("en", False, "Peace be upon you"),
+            FakeTrack("ar", True, "السلام عليكم شرح برنامج Rusty Files"),
+        ]
+    )
+
+    class FakeApi:
+        def list(self, _vid):
+            return fake_tracks
+
+    with patch("youtube_handler.YouTubeTranscriptApi", return_value=FakeApi()):
+        res = youtube_handler.fetch_and_chunk_transcript("NXYlHJyA63I")
+    assert res is not None
+    assert res["language"] == "ar"
+    assert "السلام عليكم" in res["full_text"]
+
+
+def test_arabic_definite_article_al_matching_and_cross_lingual_ranking(client):
+    test_client, _storage = client
+    vec = np.ones(4, dtype=np.float32)
+
+    with patch("main.get_embeddings", new=AsyncMock(return_value=[vec])):
+        vid_resp = test_client.post(
+            "/api/capture",
+            json={
+                "source_type": "youtube_transcript",
+                "url": "https://www.youtube.com/watch?v=NXYlHJyA63I",
+                "title": "شرح كامل | مدير ملفات احترافي لويندوز بميزات خرافية",
+                "text": "[00:00] السلام عليكم في هذا الفيديو نشرح برنامج ادارة الملفات لويندوز.",
+            },
+        )
+    assert vid_resp.status_code == 200
+    vid_id = vid_resp.json()["capture_id"]
+
+    # 1. Direct Arabic query with 'ال' ("مدير الملفات") matches title "مدير ملفات" strongly
+    with patch("main.get_single_embedding", return_value=None):
+        ar_res = test_client.post("/api/search", json={"query": "مدير الملفات", "multilingual": False}).json()
+        assert len(ar_res["results"]) == 1
+        assert ar_res["results"][0]["capture_id"] == vid_id
+        assert ar_res["results"][0]["score"] >= 0.85
+
+    # 2. Cross-lingual French query ("Gestionnaire de fichiers") expanded to "مدير الملفات" ranks the video high
+    with (
+        patch("main.list_models", return_value={"connected": True, "models": ["LFM3-VL-2B"], "error": None}),
+        patch("main.get_single_embedding", return_value=vec),
+        patch("main.expand_query_multilingual", new=AsyncMock(return_value=["file manager", "مدير الملفات"])),
+        patch("main._embed_batch", new=AsyncMock(return_value=([vec, vec], "bge-m3"))),
+    ):
+        fr_res = test_client.post("/api/search", json={"query": "Gestionnaire de fichiers", "multilingual": True}).json()
+        assert len(fr_res["results"]) >= 1
+        assert fr_res["results"][0]["capture_id"] == vid_id
+        assert fr_res["results"][0]["score"] >= 0.85
+
+
+
 
 
 

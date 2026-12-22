@@ -123,9 +123,9 @@ def fetch_and_chunk_transcript(
     video_id: str,
     *,
     chunk_seconds: int = 45,
-    preferred_languages: tuple[str, ...] = ("fr", "en"),
+    preferred_languages: tuple[str, ...] = ("fr", "ar", "en"),
 ) -> dict[str, Any] | None:
-    """Fetch YouTube subtitles (fr -> en -> any available) and chunk into 45s blocks.
+    """Fetch YouTube subtitles preferring the video's original spoken language, and chunk into 45s blocks.
 
     Updates module status so callers can distinguish between genuinely absent subtitles
     ("no_transcript") and transient/blocked network errors ("error").
@@ -140,14 +140,30 @@ def fetch_and_chunk_transcript(
     try:
         ytt = YouTubeTranscriptApi()
         transcript_list = ytt.list(video_id)
+        all_tracks = list(transcript_list)
 
         selected = None
-        try:
-            selected = transcript_list.find_transcript(list(preferred_languages))
-        except Exception:
-            for item in transcript_list:
-                selected = item
-                break
+        # Prefer manual or auto-generated track in the video's original spoken language (ASR)
+        generated_track = next((t for t in all_tracks if getattr(t, "is_generated", False)), None)
+        if generated_track is not None:
+            orig_lang = (getattr(generated_track, "language_code", "") or "").lower().split("-")[0]
+            manual_orig = next(
+                (
+                    t
+                    for t in all_tracks
+                    if not getattr(t, "is_generated", False)
+                    and (getattr(t, "language_code", "") or "").lower().split("-")[0] == orig_lang
+                ),
+                None,
+            )
+            selected = manual_orig or generated_track
+
+        if selected is None:
+            try:
+                selected = transcript_list.find_transcript(list(preferred_languages))
+            except Exception:
+                if all_tracks:
+                    selected = all_tracks[0]
 
         if selected is None:
             _LAST_TRANSCRIPT_STATUS = "no_transcript"

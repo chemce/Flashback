@@ -305,7 +305,10 @@
     "shared with public", "shared with: public", "laisser un commentaire",
     "écrire un commentaire", "écrire un commentaire...", "écrire un commentaire…",
     "write a comment", "write a comment...", "write a comment…",
-    "toutes les réactions :", "all reactions:"
+    "toutes les réactions :", "all reactions:",
+    "name", "last commit message", "last commit date", "folders and files", "history",
+    "public", "private", "add file", "latest commit", "go to file", "code", "issues",
+    "pull requests", "actions", "projects", "security", "insights", "star", "fork", "watch"
   ]);
 
   function cleanExtractedNoise(rawText) {
@@ -322,9 +325,13 @@
       const withoutHeading = line.replace(/^#{1,4}\s+/, "").trim();
       if (!withoutHeading) continue;
       if (/^[·•….\-|—\s]+$/.test(withoutHeading)) continue;
-      // Drop isolated numeric counters, "+5", engagement counts, or tiny relative timestamps ("1 j", "2 h ·", "3 min")
+      // Drop isolated numeric counters, "+5", engagement counts, or tiny relative timestamps ("1 j", "2 h ·", "6,3 k il y a 1 j")
       if (/^[+]?\d+(?:[.,]\d+)?\s*[kKmMbB]?$/.test(withoutHeading)) continue;
-      if (/^\d+(?:[.,]\d+)?\s*[kKmMbB]?\s*(commentaires?|partages?|vues?|réactions?|comments?|shares?|views?|reactions?|likes?)$/i.test(withoutHeading)) continue;
+      if (/^\d+(?:[.,]\d+)?\s*[kKmMbB]?\s*(commentaires?|partages?|vues?|réactions?|comments?|shares?|views?|reactions?|likes?|commits?|stars?|forks?)$/i.test(withoutHeading)) continue;
+      if (/^(?:fork|star|watch)\s*\(\s*[\d.,]+\s*[kKmMbB]?\s*\)$/i.test(withoutHeading)) continue;
+      if (/^\d+\s+branch(?:es)?\s+\d+\s+tags?$/i.test(withoutHeading)) continue;
+      if (/^(?:[0-9a-f]{7,40}\s*[·•]\s*)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}$/i.test(withoutHeading)) continue;
+      if (/^(?:\d+(?:[.,]\d+)?\s*[kKmMbB]?\s*(?:vues?|views?)?\s*[·•]?\s*)?(?:il y a\s+\d+\s*(?:j|h|m|min|s|sem|mois|an|ans)\.?|\d+\s*(?:days?|hours?|minutes?|seconds?|weeks?|months?|years?)\s+ago)\s*[·•]?$/i.test(withoutHeading)) continue;
       if (/^\d+\s*(j|h|m|min|s|sem|d|hr|hrs|w|mo|y)\s*[·•]*$/i.test(withoutHeading)) continue;
       const low = withoutHeading.toLowerCase();
       if (UI_NOISE_LINES.has(low)) continue;
@@ -1034,6 +1041,9 @@
 
     const mainCandidate =
       activeDialog ||
+      (location.hostname === "github.com"
+        ? document.querySelector("article.markdown-body, #readme article, #readme")
+        : null) ||
       document.querySelector("main") ||
       document.querySelector("article") ||
       document.querySelector('[role="main"]');
@@ -1277,9 +1287,32 @@
       }
       if (!tracks || tracks.length === 0) return null;
 
-      const pickTrack = (langPrefix) =>
-        tracks.find((t) => typeof t.languageCode === "string" && t.languageCode.toLowerCase().startsWith(langPrefix));
-      const chosen = pickTrack("fr") || pickTrack("en") || tracks[0];
+      const pickTrack = (langPrefix, { manualOnly = false } = {}) =>
+        tracks.find(
+          (t) =>
+            typeof t.languageCode === "string" &&
+            t.languageCode.toLowerCase().startsWith(langPrefix) &&
+            (!manualOnly || t.kind !== "asr")
+        );
+      const titleText = getYouTubeTitle();
+      const titleHasArabic = /[\u0600-\u06ff]/.test(titleText);
+      const asrTrack = tracks.find((t) => t.kind === "asr" && typeof t.languageCode === "string");
+      const asrLang = asrTrack ? asrTrack.languageCode.toLowerCase().split("-")[0] : "";
+
+      let chosen = null;
+      if (titleHasArabic) {
+        chosen = pickTrack("ar", { manualOnly: true }) || pickTrack("ar");
+      }
+      if (!chosen && asrLang) {
+        chosen = pickTrack(asrLang, { manualOnly: true }) || asrTrack;
+      }
+      if (!chosen) {
+        chosen =
+          pickTrack("fr", { manualOnly: true }) ||
+          pickTrack("ar", { manualOnly: true }) ||
+          pickTrack("en", { manualOnly: true }) ||
+          tracks[0];
+      }
       if (!chosen || !chosen.baseUrl) return null;
 
       let jsonUrl = chosen.baseUrl;

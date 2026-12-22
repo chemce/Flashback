@@ -435,6 +435,7 @@ async def _run_structure_all_job(
             title = cap.get("title") or cap.get("url") or ""
             url = cap.get("url") or ""
             full_text = cap.get("full_text") or ""
+            is_yt_transcript = cap.get("source_type") == "youtube_transcript"
             structured = await structure_page_text_llm(
                 chat_url,
                 chat_model,
@@ -442,25 +443,59 @@ async def _run_structure_all_job(
                 url,
                 full_text,
                 fast_mode=state.config.fast_ai_mode,
+                include_cleaned_text=not is_yt_transcript,
             )
             if structured:
-                block = _format_structured_block(structured)
+                merged_text, replaced = _apply_structured_llm_output(
+                    full_text, structured, allow_replace=not is_yt_transcript
+                )
                 created_date = str(cap.get("created_at") or "")[:10] or datetime.now(
                     timezone.utc
                 ).strftime("%Y-%m-%d")
-                embed_input = build_chunk_embed_text(
-                    title=title,
-                    domain=cap.get("domain") or extract_domain(url),
-                    created_at=created_date,
-                    chunk_text_val=block,
-                )
-                vec = await _embed_single(state, embed_input)
-                state.db.add_structured_summary_to_capture(
-                    int(cap["id"]),
-                    block,
-                    vec,
-                    state.config.embedding_model if vec is not None else None,
-                )
+                domain_val = cap.get("domain") or extract_domain(url)
+                if replaced:
+                    raw_chunks = chunk_text(merged_text) or [merged_text]
+                    embed_inputs = [
+                        build_chunk_embed_text(
+                            title=title,
+                            domain=domain_val,
+                            created_at=created_date,
+                            chunk_text_val=ch,
+                        )
+                        for ch in raw_chunks
+                    ]
+                    vecs: list[Any] = [None] * len(raw_chunks)
+                    model_used: str | None = None
+                    try:
+                        vecs, model_used = await _embed_batch(state, embed_inputs)
+                    except LMStudioError:
+                        pass
+                    cleaned_chunks = [
+                        {"chunk_text": ch, "embedding": v}
+                        for ch, v in zip(raw_chunks, vecs)
+                    ]
+                    state.db.add_structured_summary_to_capture(
+                        int(cap["id"]),
+                        merged_text,
+                        None,
+                        model_used,
+                        replace_with_cleaned=True,
+                        cleaned_chunks=cleaned_chunks,
+                    )
+                else:
+                    embed_input = build_chunk_embed_text(
+                        title=title,
+                        domain=domain_val,
+                        created_at=created_date,
+                        chunk_text_val=merged_text,
+                    )
+                    vec = await _embed_single(state, embed_input)
+                    state.db.add_structured_summary_to_capture(
+                        int(cap["id"]),
+                        merged_text,
+                        vec,
+                        state.config.embedding_model if vec is not None else None,
+                    )
             else:
                 state.reindex.errors += 1
                 state.reindex.last_error = f"Échec de structuration LLM pour capture #{cap['id']}."
@@ -587,6 +622,7 @@ async def _run_structure_all_job(
             title = cap.get("title") or cap.get("url") or ""
             url = cap.get("url") or ""
             full_text = cap.get("full_text") or ""
+            is_yt_transcript = cap.get("source_type") == "youtube_transcript"
             structured = await structure_page_text_llm(
                 chat_url,
                 chat_model,
@@ -594,25 +630,59 @@ async def _run_structure_all_job(
                 url,
                 full_text,
                 fast_mode=state.config.fast_ai_mode,
+                include_cleaned_text=not is_yt_transcript,
             )
             if structured:
-                block = _format_structured_block(structured)
+                merged_text, replaced = _apply_structured_llm_output(
+                    full_text, structured, allow_replace=not is_yt_transcript
+                )
                 created_date = str(cap.get("created_at") or "")[:10] or datetime.now(
                     timezone.utc
                 ).strftime("%Y-%m-%d")
-                embed_input = build_chunk_embed_text(
-                    title=title,
-                    domain=cap.get("domain") or extract_domain(url),
-                    created_at=created_date,
-                    chunk_text_val=block,
-                )
-                vec = await _embed_single(state, embed_input)
-                state.db.add_structured_summary_to_capture(
-                    int(cap["id"]),
-                    block,
-                    vec,
-                    state.config.embedding_model if vec is not None else None,
-                )
+                domain_val = cap.get("domain") or extract_domain(url)
+                if replaced:
+                    raw_chunks = chunk_text(merged_text) or [merged_text]
+                    embed_inputs = [
+                        build_chunk_embed_text(
+                            title=title,
+                            domain=domain_val,
+                            created_at=created_date,
+                            chunk_text_val=ch,
+                        )
+                        for ch in raw_chunks
+                    ]
+                    vecs: list[Any] = [None] * len(raw_chunks)
+                    model_used: str | None = None
+                    try:
+                        vecs, model_used = await _embed_batch(state, embed_inputs)
+                    except LMStudioError:
+                        pass
+                    cleaned_chunks = [
+                        {"chunk_text": ch, "embedding": v}
+                        for ch, v in zip(raw_chunks, vecs)
+                    ]
+                    state.db.add_structured_summary_to_capture(
+                        int(cap["id"]),
+                        merged_text,
+                        None,
+                        model_used,
+                        replace_with_cleaned=True,
+                        cleaned_chunks=cleaned_chunks,
+                    )
+                else:
+                    embed_input = build_chunk_embed_text(
+                        title=title,
+                        domain=domain_val,
+                        created_at=created_date,
+                        chunk_text_val=merged_text,
+                    )
+                    vec = await _embed_single(state, embed_input)
+                    state.db.add_structured_summary_to_capture(
+                        int(cap["id"]),
+                        merged_text,
+                        vec,
+                        state.config.embedding_model if vec is not None else None,
+                    )
             else:
                 state.reindex.errors += 1
                 state.reindex.last_error = f"Échec de structuration LLM pour capture #{cap['id']}."
@@ -640,21 +710,52 @@ def _format_structured_block(structured: str) -> str:
     return f"[Synthèse structurée]\n{clean}"
 
 
+def _apply_structured_llm_output(
+    original_text: str, llm_output: str, *, allow_replace: bool
+) -> tuple[str, bool]:
+    """Combine LLM structured summary (and optional [Texte nettoyé]) with original text.
+
+    Returns (result_text, replaced_original). When replaced_original is False,
+    result_text is only the formatted [Synthèse structurée] header block.
+    """
+    formatted = _format_structured_block(llm_output)
+    marker = "[Texte nettoyé]"
+    if allow_replace and marker in formatted:
+        summary_part, cleaned_part = formatted.split(marker, 1)
+        cleaned_body = cleaned_part.strip()
+        if len(cleaned_body) >= 20:
+            vlm_idx = (original_text or "").find("[Description visuelle]")
+            vlm_tail = (
+                f"\n\n{original_text[vlm_idx:].strip()}"
+                if vlm_idx != -1 and "[Description visuelle]" not in summary_part
+                else ""
+            )
+            merged = f"{summary_part.strip()}\n\n{marker}\n{cleaned_body}{vlm_tail}".strip()
+            return merged, True
+        formatted = _format_structured_block(summary_part)
+    return formatted, False
+
+
 async def _maybe_structure_text(
-    state: AppState, title: str, url: str, text: str
-) -> str | None:
+    state: AppState,
+    title: str,
+    url: str,
+    text: str,
+    *,
+    include_cleaned_text: bool = True,
+) -> tuple[str | None, bool]:
     if (
         not state.config.ai_structuring_enabled
         or len((text or "").strip()) < 60
         or text.lstrip().startswith("[Synthèse structurée]")
     ):
-        return None
+        return None, False
     try:
         chat_url, chat_model, _ = await _resolve_chat_endpoint(state)
     except LocalEngineError:
-        return None
+        return None, False
     if not chat_url or not chat_model:
-        return None
+        return None, False
     structured = await structure_page_text_llm(
         chat_url,
         chat_model,
@@ -662,8 +763,14 @@ async def _maybe_structure_text(
         url,
         text,
         fast_mode=state.config.fast_ai_mode,
+        include_cleaned_text=include_cleaned_text,
     )
-    return _format_structured_block(structured) if structured else None
+    if not structured:
+        return None, False
+    out_text, replaced = _apply_structured_llm_output(
+        text, structured, allow_replace=include_cleaned_text
+    )
+    return out_text, replaced
 
 
 async def _extract_pdf_text_from_url(url: str) -> tuple[str, str] | None:
@@ -766,18 +873,11 @@ async def _smart_hybrid_search(
         cross_script_needed = (has_arabic_db and not has_arabic_query) or (
             not has_arabic_db and has_arabic_query
         )
-        low_emb = (state.config.embedding_model or "").lower()
-        is_multilingual_embed = any(
-            h in low_emb for h in ("bge-m3", "qwen3-embedding", "multilingual", "e5-")
-        )
-        semantic_already_strong = bool(
-            res.get("semantic_used") and is_multilingual_embed and (top_score or 0.0) >= 0.52
-        )
-        # Skip slow LLM query expansion when multilingual vectors already returned strong hits
         needs_expansion = (
             not res["results"]
             or (top_score or 0.0) < 0.45
-            or (cross_script_needed and not semantic_already_strong)
+            or cross_script_needed
+            or (len(db_langs) > 1 and (top_score or 0.0) < 0.72)
         )
 
         if needs_expansion:
@@ -1009,14 +1109,19 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
         if embed_warmup_task is not None:
             await asyncio.gather(embed_warmup_task, return_exceptions=True)
 
-    structured_block = await _maybe_structure_text(
+    structured_text, replaced_original = await _maybe_structure_text(
         state,
         effective_title or payload.url,
         payload.url,
         clean_text,
+        include_cleaned_text=True,
     )
-    if structured_block:
-        clean_text = f"{structured_block}\n\n{clean_text}"
+    if structured_text:
+        clean_text = (
+            structured_text
+            if replaced_original
+            else f"{structured_text}\n\n{clean_text}"
+        )
 
     raw_chunks = chunk_text(clean_text) if clean_text else [effective_title or payload.url]
     if not raw_chunks:
@@ -1144,11 +1249,12 @@ async def youtube_check(payload: YouTubeCheckRequest) -> dict[str, Any]:
     yt_full_text = transcript_data["full_text"]
     yt_chunks = list(transcript_data["chunks"])
 
-    structured_block = await _maybe_structure_text(
+    structured_block, _ = await _maybe_structure_text(
         state,
         yt_title,
         yt_url,
         yt_full_text,
+        include_cleaned_text=False,
     )
     if structured_block:
         yt_full_text = f"{structured_block}\n\n{yt_full_text}".strip()
