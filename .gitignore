@@ -11,5 +11,12 @@ backend/storage_path.txt
 
 # Archives & OS files
 *.zip
+*.exe
 Thumbs.db
 .DS_Store
+
+# Local build artifacts & design scratch
+build_pyinstaller/
+build_engine/
+dist_installer/
+design_proposals/

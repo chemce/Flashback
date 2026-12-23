@@ -22,7 +22,24 @@ import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field, field_validator
 
-BACKEND_DIR = Path(__file__).resolve().parent
+from visual_search import (
+    VISUAL_VEC_DIM,
+    compute_visual_vector_from_bytes,
+    compute_visual_vector_from_path,
+)
+
+import sys
+
+def _default_runtime_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        local = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        base = Path(local) / "Flashback"
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+    return Path(__file__).resolve().parent
+
+
+BACKEND_DIR = _default_runtime_dir()
 STORAGE_POINTER_FILE = BACKEND_DIR / "storage_path.txt"
 
 DEFAULT_EXCLUDED_DOMAINS = [
@@ -78,6 +95,8 @@ class FlashbackConfig(BaseModel):
     chat_model: str = ""
     vlm_enabled: bool = False
     vlm_model: str = ""
+    ocr_enabled: bool = True
+    ocr_model: str = "windows-ocr"
     fast_ai_mode: bool = True
     ai_structuring_enabled: bool = False
     excluded_domains: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDED_DOMAINS))
@@ -1049,6 +1068,8 @@ class FlashbackDB:
                     created_at TEXT NOT NULL,
                     created_epoch REAL NOT NULL,
                     vlm_status INTEGER NOT NULL DEFAULT 0,
+                    ocr_status INTEGER NOT NULL DEFAULT 0,
+                    visual_vec BLOB,
                     tags TEXT NOT NULL DEFAULT ''
                 );
 
@@ -1099,12 +1120,23 @@ class FlashbackDB:
                 cur.execute(
                     "ALTER TABLE captures ADD COLUMN vlm_status INTEGER NOT NULL DEFAULT 0"
                 )
+            if "ocr_status" not in cols:
+                cur.execute(
+                    "ALTER TABLE captures ADD COLUMN ocr_status INTEGER NOT NULL DEFAULT 0"
+                )
+            if "visual_vec" not in cols:
+                cur.execute(
+                    "ALTER TABLE captures ADD COLUMN visual_vec BLOB"
+                )
             if "tags" not in cols:
                 cur.execute(
                     "ALTER TABLE captures ADD COLUMN tags TEXT NOT NULL DEFAULT ''"
                 )
             cur.execute(
                 "UPDATE captures SET vlm_status = 1 WHERE vlm_status = 0 AND full_text LIKE '%[Description visuelle]%'"
+            )
+            cur.execute(
+                "UPDATE captures SET ocr_status = 1 WHERE ocr_status = 0 AND full_text LIKE '%[Texte image (OCR)]%'"
             )
             untagged = cur.execute(
                 "SELECT id, source_type, url, domain, title, full_text FROM captures WHERE tags = ''"
@@ -1149,7 +1181,7 @@ class FlashbackDB:
         self.merge_social_feed_duplicates()
 
     def save_thumbnail(self, capture_id: int, image_b64: str | None) -> str | None:
-        """Decode base64 image, resize <=640px wide, save compressed JPEG."""
+        """Decode base64 image, resize <=640px wide, save compressed JPEG and visual vector."""
         if not image_b64:
             return None
         try:
@@ -1164,6 +1196,12 @@ class FlashbackDB:
                 filename = f"cap_{capture_id}.jpg"
                 out_path = self.images_dir / filename
                 rgb.save(out_path, format="JPEG", quality=38, optimize=True)
+            vis_vec = compute_visual_vector_from_bytes(raw_bytes)
+            if vis_vec is not None:
+                self._conn.execute(
+                    "UPDATE captures SET visual_vec = ? WHERE id = ?",
+                    (vis_vec.astype(np.float32).tobytes(), capture_id),
+                )
             return filename
         except Exception:
             return None
@@ -1342,6 +1380,282 @@ class FlashbackDB:
                 (status, capture_id),
             )
             self._conn.commit()
+
+    def get_captures_needing_ocr(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, source_type, url, domain, title, image_path, text_path, full_text, created_at
+                FROM captures
+                WHERE image_path IS NOT NULL
+                  AND ocr_status = 0
+                  AND full_text NOT LIKE '%[Texte image (OCR)]%'
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_ocr_status(self, capture_id: int, status: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE captures SET ocr_status = ? WHERE id = ?",
+                (status, capture_id),
+            )
+            self._conn.commit()
+
+    def add_ocr_text_to_capture(
+        self,
+        capture_id: int,
+        ocr_text: str,
+        vec: np.ndarray | None,
+        embedding_model: str | None,
+    ) -> bool:
+        """Append extracted [Texte image (OCR)] to an existing capture and index it."""
+        clean_ocr = (ocr_text or "").strip()
+        if not clean_ocr:
+            self.mark_ocr_status(capture_id, 1)
+            return False
+        ocr_block = (
+            clean_ocr
+            if "[Texte image (OCR)]" in clean_ocr
+            else f"[Texte image (OCR)]\n{clean_ocr}"
+        )
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT url, domain, title, text_path, full_text FROM captures WHERE id = ?",
+                (capture_id,),
+            ).fetchone()
+            if not row:
+                return False
+
+            existing_full = (row["full_text"] or "").strip()
+            if "[Texte image (OCR)]" in existing_full:
+                self._conn.execute(
+                    "UPDATE captures SET ocr_status = 1 WHERE id = ?",
+                    (capture_id,),
+                )
+                self._conn.commit()
+                return False
+
+            new_full_text = f"{existing_full}\n\n{ocr_block}".strip() if existing_full else ocr_block
+            self._conn.execute(
+                "UPDATE captures SET full_text = ?, ocr_status = 1 WHERE id = ?",
+                (new_full_text, capture_id),
+            )
+            if row["text_path"]:
+                self.save_text_file(row["text_path"], new_full_text)
+
+            max_idx_row = self._conn.execute(
+                "SELECT COALESCE(MAX(chunk_index), -1) AS max_idx FROM chunks WHERE capture_id = ?",
+                (capture_id,),
+            ).fetchone()
+            next_idx = int(max_idx_row["max_idx"]) + 1
+
+            emb_blob = vec.astype(np.float32).tobytes() if vec is not None else None
+            emb_dim = int(vec.shape[0]) if vec is not None else None
+            emb_model_used = embedding_model if vec is not None else None
+            pending = 0 if vec is not None else 1
+
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO chunks (
+                    capture_id, chunk_index, chunk_text, start_time, deep_link,
+                    embedding, embedding_model, embedding_dim, pending_embedding
+                ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)
+                """,
+                (
+                    capture_id,
+                    next_idx,
+                    ocr_block,
+                    row["url"],
+                    emb_blob,
+                    emb_model_used,
+                    emb_dim,
+                    pending,
+                ),
+            )
+            chunk_id = int(cur.lastrowid)
+            if self._fts_enabled:
+                cur.execute(
+                    "INSERT INTO chunks_fts (chunk_id, capture_id, title, domain, chunk_text) VALUES (?, ?, ?, ?, ?)",
+                    (chunk_id, capture_id, row["title"] or "", row["domain"] or "", ocr_block),
+                )
+            self._conn.commit()
+            self._invalidate_vec_cache()
+            return True
+
+    def ensure_visual_vectors(self, limit: int = 500) -> int:
+        """Compute visual descriptors for existing thumbnails lacking visual_vec."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, image_path
+                FROM captures
+                WHERE image_path IS NOT NULL
+                  AND visual_vec IS NULL
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            if not rows:
+                return 0
+            updated = 0
+            cur = self._conn.cursor()
+            for r in rows:
+                img_path = self.images_dir / str(r["image_path"])
+                vec = compute_visual_vector_from_path(img_path)
+                if vec is not None:
+                    cur.execute(
+                        "UPDATE captures SET visual_vec = ? WHERE id = ?",
+                        (vec.astype(np.float32).tobytes(), int(r["id"])),
+                    )
+                    updated += 1
+            if updated:
+                self._conn.commit()
+            return updated
+
+    def search_by_image(
+        self,
+        *,
+        query_vec: np.ndarray | None,
+        ocr_text: str = "",
+        ocr_embedding: np.ndarray | None = None,
+        embedding_model: str = "",
+        date_filter: str = "all",
+        type_filter: str = "all",
+        domain_filter: str = "",
+        tag_filter: str = "all",
+        date_from: str | None = None,
+        date_to: str | None = None,
+        limit: int = 30,
+        min_visual_score: float = 0.22,
+    ) -> dict[str, Any]:
+        """Rank captures by visual thumbnail similarity fused with optional OCR text matching."""
+        self.ensure_visual_vectors()
+
+        where_clauses, filter_params = self._build_filter_sql(
+            date_filter,
+            type_filter,
+            domain_filter=domain_filter,
+            tag_filter=tag_filter,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        where_sql = ("AND " + " AND ".join(where_clauses)) if where_clauses else ""
+
+        ocr_scores_by_cap: dict[int, float] = {}
+        clean_ocr = (ocr_text or "").strip()
+        if clean_ocr:
+            txt_res = self.search_hybrid(
+                query=clean_ocr[:220],
+                query_vec=ocr_embedding,
+                embedding_model=embedding_model,
+                date_filter=date_filter,
+                type_filter=type_filter,
+                domain_filter=domain_filter,
+                tag_filter=tag_filter,
+                date_from=date_from,
+                date_to=date_to,
+                limit=max(30, limit * 2),
+            )
+            for item in txt_res.get("results") or []:
+                cid = int(item["capture_id"])
+                ocr_scores_by_cap[cid] = max(ocr_scores_by_cap.get(cid, 0.0), float(item.get("score") or 0.0))
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    cap.id AS capture_id,
+                    cap.source_type,
+                    cap.url,
+                    cap.domain,
+                    cap.title,
+                    cap.video_id,
+                    cap.timestamp_sec,
+                    cap.text_path,
+                    cap.image_path,
+                    cap.full_text,
+                    cap.created_at,
+                    cap.created_epoch,
+                    cap.vlm_status,
+                    cap.tags,
+                    cap.visual_vec
+                FROM captures cap
+                WHERE cap.visual_vec IS NOT NULL
+                  {where_sql}
+                ORDER BY cap.created_epoch DESC
+                """,
+                (*filter_params,),
+            ).fetchall()
+
+        q_norm = None
+        if query_vec is not None:
+            qn = query_vec.astype(np.float32)
+            norm = float(np.linalg.norm(qn))
+            if norm > 1e-8:
+                q_norm = qn / norm
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for r in rows:
+            cap_id = int(r["capture_id"])
+            vis_score = 0.0
+            blob = r["visual_vec"]
+            if q_norm is not None and blob:
+                vec = np.frombuffer(blob, dtype=np.float32)
+                if vec.shape[0] == q_norm.shape[0]:
+                    raw_sim = float(np.dot(q_norm, vec))
+                    vis_score = max(0.0, min(1.0, (raw_sim - 0.15) / 0.85))
+
+            txt_score = ocr_scores_by_cap.get(cap_id, 0.0)
+            if txt_score > 0.0:
+                combined = min(1.0, 0.58 * vis_score + 0.42 * txt_score + (0.12 if vis_score > 0.65 else 0.0))
+                match_type = "visual+ocr"
+            else:
+                combined = vis_score
+                match_type = "visual"
+
+            if combined < min_visual_score and txt_score == 0.0:
+                continue
+
+            snippet = re.sub(r"\s+", " ", r["full_text"] or "").strip()[:260]
+            deep_link = r["url"]
+            if r["source_type"] == "youtube_transcript" and r["video_id"]:
+                deep_link = f"https://www.youtube.com/watch?v={r['video_id']}"
+            scored.append(
+                (
+                    combined,
+                    {
+                        "capture_id": cap_id,
+                        "source_type": r["source_type"],
+                        "url": r["url"],
+                        "deep_link": deep_link,
+                        "domain": r["domain"],
+                        "title": r["title"],
+                        "video_id": r["video_id"],
+                        "timestamp_sec": r["timestamp_sec"],
+                        "text_path": r["text_path"],
+                        "image_path": r["image_path"],
+                        "snippet": snippet,
+                        "created_at": r["created_at"],
+                        "vlm_done": int(r["vlm_status"] or 0) == 1,
+                        "tags": _split_tags_str(r["tags"]),
+                        "score": round(float(combined), 4),
+                        "match_type": match_type,
+                    },
+                )
+            )
+
+        scored.sort(key=lambda tup: tup[0], reverse=True)
+        return {
+            "results": [item for _, item in scored[:limit]],
+            "semantic_used": q_norm is not None,
+            "keyword_used": bool(ocr_scores_by_cap),
+        }
 
     def dismiss_pending_vlm(self) -> int:
         with self._lock:
@@ -1904,6 +2218,7 @@ class FlashbackDB:
         image_b64: str | None = None,
         embedding_model: str | None = None,
         vlm_status: int = 0,
+        ocr_status: int = 0,
         tags: list[str] | None = None,
         is_image_page: bool = False,
         is_video_page: bool = False,
@@ -1937,8 +2252,8 @@ class FlashbackDB:
                 INSERT INTO captures (
                     source_type, url, canonical_url, domain, title,
                     video_id, timestamp_sec, content_hash, text_path, image_path,
-                    full_text, created_at, created_epoch, vlm_status, tags
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    full_text, created_at, created_epoch, vlm_status, ocr_status, tags
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     source_type,
@@ -1955,6 +2270,7 @@ class FlashbackDB:
                     created_at,
                     created_epoch,
                     vlm_status,
+                    ocr_status,
                     tags_csv,
                 ),
             )
@@ -2948,6 +3264,16 @@ class FlashbackDB:
                     """
                 ).fetchone()[0]
             )
+            ocr_pending_count = int(
+                self._conn.execute(
+                    """
+                    SELECT COUNT(*) FROM captures
+                    WHERE image_path IS NOT NULL
+                      AND ocr_status = 0
+                      AND full_text NOT LIKE '%[Texte image (OCR)]%'
+                    """
+                ).fetchone()[0]
+            )
             src_rows = self._conn.execute(
                 "SELECT source_type, COUNT(*) AS cnt FROM captures GROUP BY source_type"
             ).fetchall()
@@ -2991,6 +3317,7 @@ class FlashbackDB:
             "pending_count": pending_count,
             "mismatched_count": mismatched_count,
             "vlm_pending_count": vlm_pending_count,
+            "ocr_pending_count": ocr_pending_count,
             "stored_models": stored_models,
             "source_counts": source_counts,
             "top_domains": top_domains,

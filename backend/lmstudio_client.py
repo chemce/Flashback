@@ -519,9 +519,8 @@ def _prepare_vlm_image_data_uri(
         raw_bytes = base64.b64decode(raw_payload)
         with Image.open(io.BytesIO(raw_bytes)) as img:
             rgb = img.convert("RGB")
-            if rgb.width > max_width:
-                new_h = max(1, int(rgb.height * (max_width / rgb.width)))
-                rgb = rgb.resize((max_width, new_h), Image.Resampling.LANCZOS)
+            if rgb.width > max_width or rgb.height > max_width:
+                rgb.thumbnail((max_width, max_width), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             rgb.save(buf, format="JPEG", quality=quality, optimize=True)
             encoded = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -535,15 +534,23 @@ def _prepare_vlm_image_data_uri(
 
 
 async def _describe_image_with_prompt(
-    base_url: str, image_b64: str, prompt: str, model: str, *, fast_mode: bool = True
+    base_url: str,
+    image_b64: str,
+    prompt: str,
+    model: str,
+    *,
+    fast_mode: bool = True,
+    max_image_dim: int | None = None,
+    max_tokens: int = 1536,
 ) -> str | None:
     global _LAST_VLM_ERROR
     if not image_b64 or not model:
         _LAST_VLM_ERROR = "Image ou modèle VLM manquant."
         return None
+    target_dim = max_image_dim if max_image_dim is not None else (640 if fast_mode else 896)
     data_uri = _prepare_vlm_image_data_uri(
         image_b64,
-        max_width=640 if fast_mode else 896,
+        max_width=target_dim,
         quality=72 if fast_mode else 78,
     )
     messages = [
@@ -561,7 +568,7 @@ async def _describe_image_with_prompt(
             messages,
             model,
             temperature=0.1,
-            max_tokens=1536,
+            max_tokens=max_tokens,
             timeout=90.0,
             fast_mode=fast_mode,
         )
@@ -649,6 +656,96 @@ async def describe_frame_vlm(
     return _sanitize_vlm_output(out or "")
 
 
+async def extract_text_ocr_vlm(
+    base_url: str,
+    image_b64: str,
+    model: str,
+) -> str:
+    """Extract verbatim visible text from an image using a compact local VLM/OCR model."""
+    prompt = (
+        "Transcribe ALL visible text in this image verbatim, preserving line breaks. "
+        "Output ONLY the extracted text without any introduction, explanation, or markdown."
+    )
+    out = await _describe_image_with_prompt(
+        base_url, image_b64, prompt, model, fast_mode=True
+    )
+    return (out or "").strip()
+
+
+async def extract_image_search_query_vlm(
+    base_url: str,
+    image_b64: str,
+    model: str,
+    *,
+    fast_mode: bool = True,
+) -> dict[str, Any]:
+    """Analyze a query image globally to extract its main subject, context, and search keywords."""
+    prompt = (
+        "Identifie l'objet/scène de l'image pour chercher dans un historique web/vidéo.\n"
+        "Réponds UNIQUEMENT en JSON court :\n"
+        '{"context": "<sujet court 2-4 mots, ex: Ballon de volleyball>", '
+        '"keywords": ["<6 à 8 mots-clés variés en français et anglais, ex: volleyball, match, sport>"]}'
+    )
+    raw = await _describe_image_with_prompt(
+        base_url,
+        image_b64,
+        prompt,
+        model,
+        fast_mode=fast_mode,
+        max_image_dim=384,
+        max_tokens=180,
+    )
+    if not raw:
+        return {}
+
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.MULTILINE).strip()
+
+    context_str = ""
+    keywords: list[str] = []
+
+    match = re.search(r"\{[\s\S]*\}", cleaned)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                context_str = str(parsed.get("context") or parsed.get("subject") or "").strip()
+                raw_kw = parsed.get("keywords") or []
+                if isinstance(raw_kw, list):
+                    keywords = [str(k).strip() for k in raw_kw if str(k).strip()]
+                elif isinstance(raw_kw, str):
+                    keywords = [k.strip() for k in raw_kw.split(",") if k.strip()]
+        except Exception:
+            pass
+
+    if not context_str and not keywords:
+        lines = [ln.strip(" •-*") for ln in cleaned.splitlines() if ln.strip()]
+        if lines:
+            context_str = lines[0][:120]
+            if len(lines) > 1:
+                for extra in lines[1:]:
+                    for part in re.split(r"[,;|]", extra):
+                        p = part.strip(" .")
+                        if 2 <= len(p) <= 45:
+                            keywords.append(p)
+
+    dedup_kw: list[str] = []
+    seen_kw: set[str] = set()
+    for kw in keywords:
+        low = kw.casefold()
+        if low not in seen_kw and len(kw) >= 2:
+            seen_kw.add(low)
+            dedup_kw.append(kw)
+
+    if not context_str and dedup_kw:
+        context_str = " ".join(dedup_kw[:3])
+
+    return {
+        "context": context_str,
+        "keywords": dedup_kw[:12],
+    }
+
+
 async def describe_web_image_vlm(
     base_url: str,
     image_b64: str,
@@ -691,6 +788,96 @@ async def describe_web_image_vlm(
         base_url, image_b64, prompt, model, fast_mode=fast_mode
     )
     return _sanitize_vlm_output(out or "")
+
+
+async def extract_text_ocr_vlm(
+    base_url: str,
+    image_b64: str,
+    model: str,
+) -> str:
+    """Extract verbatim visible text from an image using a compact local VLM/OCR model."""
+    prompt = (
+        "Transcribe ALL visible text in this image verbatim, preserving line breaks. "
+        "Output ONLY the extracted text without any introduction, explanation, or markdown."
+    )
+    out = await _describe_image_with_prompt(
+        base_url, image_b64, prompt, model, fast_mode=True
+    )
+    return (out or "").strip()
+
+
+async def extract_image_search_query_vlm(
+    base_url: str,
+    image_b64: str,
+    model: str,
+    *,
+    fast_mode: bool = True,
+) -> dict[str, Any]:
+    """Analyze a query image globally to extract its main subject, context, and search keywords."""
+    prompt = (
+        "Identifie l'objet/scène de l'image pour chercher dans un historique web/vidéo.\n"
+        "Réponds UNIQUEMENT en JSON court :\n"
+        '{"context": "<sujet court 2-4 mots, ex: Ballon de volleyball>", '
+        '"keywords": ["<6 à 8 mots-clés variés en français et anglais, ex: volleyball, match, sport>"]}'
+    )
+    raw = await _describe_image_with_prompt(
+        base_url,
+        image_b64,
+        prompt,
+        model,
+        fast_mode=fast_mode,
+        max_image_dim=384,
+        max_tokens=180,
+    )
+    if not raw:
+        return {}
+
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.MULTILINE).strip()
+
+    context_str = ""
+    keywords: list[str] = []
+
+    match = re.search(r"\{[\s\S]*\}", cleaned)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                context_str = str(parsed.get("context") or parsed.get("subject") or "").strip()
+                raw_kw = parsed.get("keywords") or []
+                if isinstance(raw_kw, list):
+                    keywords = [str(k).strip() for k in raw_kw if str(k).strip()]
+                elif isinstance(raw_kw, str):
+                    keywords = [k.strip() for k in raw_kw.split(",") if k.strip()]
+        except Exception:
+            pass
+
+    if not context_str and not keywords:
+        lines = [ln.strip(" •-*") for ln in cleaned.splitlines() if ln.strip()]
+        if lines:
+            context_str = lines[0][:120]
+            if len(lines) > 1:
+                for extra in lines[1:]:
+                    for part in re.split(r"[,;|]", extra):
+                        p = part.strip(" .")
+                        if 2 <= len(p) <= 45:
+                            keywords.append(p)
+
+    dedup_kw: list[str] = []
+    seen_kw: set[str] = set()
+    for kw in keywords:
+        low = kw.casefold()
+        if low not in seen_kw and len(kw) >= 2:
+            seen_kw.add(low)
+            dedup_kw.append(kw)
+
+    if not context_str and dedup_kw:
+        context_str = " ".join(dedup_kw[:3])
+
+    return {
+        "context": context_str,
+        "keywords": dedup_kw[:12],
+    }
 
 
 async def expand_query_multilingual(

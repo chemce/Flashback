@@ -17,8 +17,16 @@ from typing import Any
 import pystray
 from PIL import Image, ImageDraw
 
-BACKEND_DIR = Path(__file__).resolve().parent
-APP_ICON_PATH = BACKEND_DIR.parent / "extension" / "icon-512.png"
+FROZEN = bool(getattr(sys, "frozen", False))
+INSTALL_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent.parent
+BACKEND_DIR = (
+    Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "Flashback"
+    if FROZEN
+    else Path(__file__).resolve().parent
+)
+if FROZEN:
+    BACKEND_DIR.mkdir(parents=True, exist_ok=True)
+APP_ICON_PATH = INSTALL_DIR / "extension" / "icon-512.png"
 PID_FILE = BACKEND_DIR / "server.pid"
 LOG_FILE = BACKEND_DIR / "server.log"
 HOST = "127.0.0.1"
@@ -63,18 +71,25 @@ def _set_startup_enabled(
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     bdir = (backend_dir or BACKEND_DIR).resolve()
-    pythonw = bdir / ".venv" / "Scripts" / "pythonw.exe"
-    tray_py = bdir / "tray_app.py"
-    start_tray_bat = bdir / "start_tray.bat"
-    lines = [
-        "@echo off",
-        f'if exist "{pythonw}" (',
-        f'    start "" "{pythonw}" "{tray_py}"',
-        ") else (",
-        f'    call "{start_tray_bat}"',
-        ")",
-        "",
-    ]
+    if FROZEN:
+        lines = [
+            "@echo off",
+            f'start "" "{Path(sys.executable).resolve()}"',
+            "",
+        ]
+    else:
+        pythonw = bdir / ".venv" / "Scripts" / "pythonw.exe"
+        tray_py = bdir / "tray_app.py"
+        start_tray_bat = bdir / "start_tray.bat"
+        lines = [
+            "@echo off",
+            f'if exist "{pythonw}" (',
+            f'    start "" "{pythonw}" "{tray_py}"',
+            ") else (",
+            f'    call "{start_tray_bat}"',
+            ")",
+            "",
+        ]
     target.write_text("\r\n".join(lines), encoding="utf-8")
     return target
 
@@ -305,22 +320,31 @@ class FlashbackTrayController:
                 self._refresh_icon_state()
                 return
 
-            pythonw = BACKEND_DIR / ".venv" / "Scripts" / "pythonw.exe"
-            exe = str(pythonw if pythonw.is_file() else Path(sys.executable))
-            code = (
-                "import os, pathlib, sys, uvicorn; "
-                "log=open(pathlib.Path('server.log'), 'a', encoding='utf-8', buffering=1); "
-                "sys.stdout=log; sys.stderr=log; "
-                "pathlib.Path('server.pid').write_text(str(os.getpid()), encoding='utf-8'); "
-                f"uvicorn.run('main:app', host='{HOST}', port={PORT}, use_colors=False)"
-            )
-            self._proc = subprocess.Popen(
-                [exe, "-c", code],
-                cwd=str(BACKEND_DIR),
-                creationflags=CREATE_NO_WINDOW,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            if FROZEN:
+                self._proc = subprocess.Popen(
+                    [str(Path(sys.executable).resolve()), "--server"],
+                    cwd=str(BACKEND_DIR),
+                    creationflags=CREATE_NO_WINDOW,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                pythonw = BACKEND_DIR / ".venv" / "Scripts" / "pythonw.exe"
+                exe = str(pythonw if pythonw.is_file() else Path(sys.executable))
+                code = (
+                    "import os, pathlib, sys, uvicorn; "
+                    "log=open(pathlib.Path('server.log'), 'a', encoding='utf-8', buffering=1); "
+                    "sys.stdout=log; sys.stderr=log; "
+                    "pathlib.Path('server.pid').write_text(str(os.getpid()), encoding='utf-8'); "
+                    f"uvicorn.run('main:app', host='{HOST}', port={PORT}, use_colors=False)"
+                )
+                self._proc = subprocess.Popen(
+                    [exe, "-c", code],
+                    cwd=str(BACKEND_DIR),
+                    creationflags=CREATE_NO_WINDOW,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
 
         for _ in range(20):
             if _is_server_online():

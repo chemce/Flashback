@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import zipfile
 from dataclasses import dataclass, field
@@ -202,24 +203,10 @@ MODEL_CATALOG: list[ModelSpec] = [
         mmproj_url="https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/mmproj-LFM3-VL-2B-Q8_0.gguf",
     ),
     ModelSpec(
-        id="SmolVLM-500M-Instruct",
-        name="SmolVLM 500M",
-        category="vlm",
-        size_mb=520,
-        quant="Q8_0",
-        badge="Léger CPU",
-        recommended=False,
-        languages="EN / FR",
-        description="Vision ultra-légère (~520 Mo), idéale pour PC sans GPU dédié.",
-        filename="SmolVLM-500M-Instruct-Q8_0.gguf",
-        url="https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/SmolVLM-500M-Instruct-Q8_0.gguf",
-        mmproj_filename="mmproj-SmolVLM-500M-Instruct-Q8_0.gguf",
-        mmproj_url="https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/mmproj-SmolVLM-500M-Instruct-Q8_0.gguf",
-    ),
-    ModelSpec(
         id="Qwen2.5-VL-3B-Instruct",
         name="Qwen 2.5 VL 3B",
         category="vlm",
+        capabilities=("vlm",),
         size_mb=2646,
         quant="Q4_K_M",
         badge="OCR avancé",
@@ -235,6 +222,7 @@ MODEL_CATALOG: list[ModelSpec] = [
         id="Qwen2.5-VL-7B-Instruct",
         name="Qwen 2.5 VL 7B",
         category="vlm",
+        capabilities=("vlm",),
         size_mb=5280,
         quant="Q4_K_M",
         badge="Haute précision",
@@ -245,6 +233,55 @@ MODEL_CATALOG: list[ModelSpec] = [
         url="https://huggingface.co/ggml-org/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
         mmproj_filename="mmproj-Qwen2.5-VL-7B-Instruct-Q8_0.gguf",
         mmproj_url="https://huggingface.co/ggml-org/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-7B-Instruct-Q8_0.gguf",
+    ),
+    # --- OCR (Extraction rapide de texte dans les images) ---
+    ModelSpec(
+        id="SmolVLM-256M-Instruct",
+        name="SmolVLM 256M OCR",
+        category="ocr",
+        capabilities=("ocr",),
+        size_mb=266,
+        quant="Q8_0",
+        badge="Ultra-léger · 266 Mo",
+        recommended=False,
+        languages="FR / EN",
+        description="Modèle OCR/Vision ultra-léger (266 Mo) et très rapide sur CPU sans carte graphique.",
+        filename="SmolVLM-256M-Instruct-Q8_0.gguf",
+        url="https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF/resolve/main/SmolVLM-256M-Instruct-Q8_0.gguf",
+        mmproj_filename="mmproj-SmolVLM-256M-Instruct-Q8_0.gguf",
+        mmproj_url="https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF/resolve/main/mmproj-SmolVLM-256M-Instruct-Q8_0.gguf",
+    ),
+    ModelSpec(
+        id="SmolVLM2-256M-Video-Instruct",
+        name="SmolVLM2 256M Écran/Vidéo",
+        category="ocr",
+        capabilities=("ocr",),
+        size_mb=266,
+        quant="Q8_0",
+        badge="Écrans & Diapos · 266 Mo",
+        recommended=False,
+        languages="FR / EN",
+        description="Compact (266 Mo) et optimisé pour lire le texte sur les captures d'écran et vidéos.",
+        filename="SmolVLM2-256M-Video-Instruct-Q8_0.gguf",
+        url="https://huggingface.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF/resolve/main/SmolVLM2-256M-Video-Instruct-Q8_0.gguf",
+        mmproj_filename="mmproj-SmolVLM2-256M-Video-Instruct-Q8_0.gguf",
+        mmproj_url="https://huggingface.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF/resolve/main/mmproj-SmolVLM2-256M-Video-Instruct-Q8_0.gguf",
+    ),
+    ModelSpec(
+        id="SmolVLM-500M-Instruct",
+        name="SmolVLM 500M OCR",
+        category="ocr",
+        capabilities=("ocr",),
+        size_mb=520,
+        quant="Q8_0",
+        badge="Rapide CPU · 520 Mo",
+        recommended=False,
+        languages="FR / EN",
+        description="Bon équilibre vitesse/précision (~520 Mo) pour extraire le texte sur PC standard.",
+        filename="SmolVLM-500M-Instruct-Q8_0.gguf",
+        url="https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/SmolVLM-500M-Instruct-Q8_0.gguf",
+        mmproj_filename="mmproj-SmolVLM-500M-Instruct-Q8_0.gguf",
+        mmproj_url="https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/mmproj-SmolVLM-500M-Instruct-Q8_0.gguf",
     ),
 ]
 
@@ -315,7 +352,25 @@ class LocalEngineManager:
     # Paths & Installed Inspection
     # ------------------------------------------------------------------
 
+    def _seed_bundled_engine_if_needed(self) -> None:
+        if not getattr(sys, "frozen", False):
+            return
+        exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+        local_bin = self.engine_dir / exe_name
+        if local_bin.is_file():
+            return
+        bundled_dir = Path(sys.executable).resolve().parent / "engine"
+        if not (bundled_dir / exe_name).is_file():
+            return
+        self.engine_dir.mkdir(parents=True, exist_ok=True)
+        for item in bundled_dir.iterdir():
+            if item.is_file() and item.suffix.lower() != ".log":
+                dest = self.engine_dir / item.name
+                if not dest.exists():
+                    shutil.copy2(item, dest)
+
     def get_engine_binary(self) -> Path | None:
+        self._seed_bundled_engine_if_needed()
         exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
         local_bin = self.engine_dir / exe_name
         if local_bin.is_file():

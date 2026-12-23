@@ -1,27 +1,27 @@
 <img width="1000" height="563" alt="logo-1000" src="https://github.com/user-attachments/assets/fb4e46da-79ff-4bd2-822f-57ba302bd187" />
 
-# Flashback v0.5 — Your Local, Intelligent Memory for Chrome
+# Flashback v0.6 — Your Local, Intelligent Memory for Web Browsers
 
-**Version:** `0.5`
+**Version:** `0.6`
 
-**Flashback** is a 100% local, lightweight, privacy-first alternative to Windows Recall built exclusively for **Google Chrome** (and Chromium-based browsers).  
-Your web pages, PDF documents, YouTube videos, and social videos (Facebook, Instagram, TikTok) are indexed locally on your Windows disk (SQLite + compressed JPEG thumbnails + extracted text) and queried with hybrid search (semantic + keyword) or multi-turn RAG using the **built-in AI engine** (no third-party software required) or **LM Studio** as an option.
+**Flashback** is a 100% local, lightweight, privacy-first alternative to Windows Recall built for **Google Chrome** (and Chromium-based browsers: Edge, Brave, Opera, Vivaldi) as well as **Mozilla Firefox**.  
+Your web pages, PDF documents, YouTube videos, and social videos (Facebook, Instagram, TikTok) are indexed locally on your Windows disk (SQLite + compressed JPEG thumbnails + extracted text) and queried with hybrid search (semantic + keyword + visual image search) or multi-turn RAG (**Recherche Profonde**) using the **built-in AI engine** (no third-party software required) or **LM Studio** as an option.
 
 ---
 
 ## Key Features
 
-- **Smart Capture & Full Social Post Extraction**: triggers after full page load + 3 seconds of active tab dwell (ignores Incognito windows, browser system pages, and excluded domains). Extracts complete social media post descriptions (Facebook, Instagram, X/Twitter, LinkedIn, TikTok, Reddit, Threads) right at the top of the capture (including photo/video dialogs and expanded *"See more"* posts), strips social UI counters/boilerplate instantly without AI, and offers an optional **AI Text Structuring** toggle (covering web pages and YouTube transcripts) plus a **Structurer toute la base (IA)** batch button in Settings.
-- **OpenAI-Compatible Relay (`/v1/*`) — Share VRAM Models**: Flashback exposes `/v1/models`, `/v1/chat/completions` (with streaming), and `/v1/embeddings` on **`http://127.0.0.1:8765/v1`**, allowing other local-AI Chrome extensions (such as **Orbit AI**) to reuse the exact model already loaded in VRAM without running LM Studio or loading it twice.
-- **Context Menu (Right-Click)**: *Remember this page / selection / image* on demand.
-- **Global Shortcut**: `Alt+Shift+F` to open Flashback from any tab.
-- **Videos & Social Media**: extracts YouTube transcripts (45-second timestamped chunks) or falls back to periodic video frame capture, plus dedicated detection for Facebook, Instagram, TikTok, Vimeo, and Twitch videos.
-- **PDF Indexing**: automatic text extraction from PDF documents opened in Chrome (`pypdf`).
-- **Vision Analysis (VLM)**: visual descriptions for web images and short videos with global context, central theme, and rich domain-first keywords (`12–20` keywords), plus a per-card VLM re-analyze button.
-- **Hybrid Search, Reranking & Timebar**: structure-aware chunking with per-chunk metadata, singular/plural (`serveur` ↔ `serveurs`) and typo-tolerant fuzzy matching, recency boost, near-duplicate deduplication, passage reranking before RAG generation, domain filter (`site:domain.com`), type filters (`Web`, `Video`, `YouTube`, `PDF`), automatic tags, an interactive 30-day histogram timebar, and a top-bar **Refresh** button.
-- **Built-in Multi-Model AI Engine (No LM Studio Required)**: **Automatic** mode by default, first-run setup assistant (pre-selecting **BGE-M3 Multilingual** and **LFM3 VL 2B**), long-context embedding support (`-b 4096 -ub 4096` + automatic HTTP 400 fallback), downloads with **Pause / Resume / Cancel**, one-click `llama-server` engine updates when a new release is available, and full CPU fallback when no dedicated GPU is present.
-- **AI Assistant (Multi-Turn RAG)**: streaming answers with live pipeline stages and follow-up questions.
-- **Export, Dashboard & System Tray**: filtered Markdown (`.md`) or JSON (`.json`) export, disk usage stats, and a Windows System Tray icon showing models currently loaded in memory with a *Launch with Windows* toggle.
+- **Windows Standalone Installer (`Flashback_Setup_v0.6.exe`)**: installs Flashback to `C:\Flashback` with bundled Python runtime, built-in `llama-server` engine, Desktop & Start Menu shortcuts, and an interactive 3-step extension setup wizard at the end of installation.
+- **Refined Compartmentalized UI & GitHub Auto-Updater**: redesigned soft-depth light interface separating search, filters, timebar, captures, and settings cleanly; automatic version check against GitHub Releases with one-click download & install without losing data.
+- **Local OCR (Text Detection in Images)**: extracts text directly inside screenshots, web images, and slides using **Windows OCR (0 MB, instant)** or optional lightweight downloadable OCR models (`SmolVLM 256M OCR`, `SmolVLM2 256M`, `SmolVLM 500M OCR`), plus batch OCR extraction in Settings.
+- **Semantic & Visual Image Search**: upload, drag-and-drop, or paste (`Ctrl+V`) any image into the search bar — Flashback analyzes the image globally with local Vision AI (subject, context, FR/EN keywords), reads embedded text (OCR), and matches both semantically across all captures and visually across thumbnails.
+- **Multi-Browser Extension (`extension/` & `extension_firefox/`)**: works across Chrome, Edge, Brave, Opera, Vivaldi, and Mozilla Firefox.
+- **Smart Capture & Full Social Post Extraction**: triggers after full page load + 3 seconds of active tab dwell (ignores Incognito windows, browser system pages, and excluded domains). Extracts complete social media post descriptions right at the top of the capture, preserves original YouTube spoken language on auto-dubbed multi-track videos, strips boilerplate instantly, and offers optional **AI Text Structuring** plus **Structurer toute la base (IA)**.
+- **OpenAI-Compatible Relay (`/v1/*`) — Share VRAM Models**: Flashback exposes `/v1/models`, `/v1/chat/completions` (with streaming), and `/v1/embeddings` on **`http://127.0.0.1:8765/v1`**, allowing other local-AI extensions (such as **Orbit AI**) to reuse the loaded model without loading it twice.
+- **Context Menu & Global Shortcut**: right-click *Remember this page / selection / image*, or press `Alt+Shift+F` from any tab.
+- **Videos & PDF Indexing**: extracts YouTube transcripts (45-second timestamped chunks) or falls back to periodic video frame capture, plus dedicated social video detection and automatic PDF text extraction (`pypdf`).
+- **Vision Analysis (VLM) & Deep Search (RAG)**: visual descriptions with global context and rich domain-first keywords, plus streaming multi-turn RAG answers (**Recherche Profonde**) with passage reranking and source citations.
+- **Built-in Multi-Model AI Engine**: organized catalog across **Embeddings**, **2-in-1 Omni**, **Chat / RAG**, **Vision (VLM)**, and **OCR** with Pause / Resume / Cancel downloads and automatic CPU fallback.
 
 ---
 
@@ -32,24 +32,22 @@ Flashback/
 ├── backend/
 │   ├── main.py              # FastAPI server & OpenAI /v1/* relay (http://127.0.0.1:8765)
 │   ├── database.py          # SQLite storage + NumPy cosine similarity + FTS5 + RAG reranker
-│   ├── lmstudio_client.py   # /v1/models, /v1/embeddings, /v1/chat/completions (+ VLM) client
-│   ├── youtube_handler.py   # YouTube transcript extractor (45s timestamped chunks)
+│   ├── lmstudio_client.py   # /v1/models, /v1/embeddings, /v1/chat/completions (+ VLM/OCR) client
 │   ├── local_engine.py      # Built-in llama-server engine manager & multi-model GGUF catalog
+│   ├── ocr_engine.py        # Local Windows WinRT OCR engine wrapper
+│   ├── visual_search.py     # Offline perceptual & structural image descriptor
+│   ├── updater.py           # GitHub Releases auto-updater
+│   ├── youtube_handler.py   # YouTube transcript extractor (original spoken language)
 │   ├── tray_app.py          # Windows system tray icon (Start/Stop/Models in RAM/Logs/Startup)
+│   ├── launcher.py          # Standalone Windows entry point (PyInstaller)
 │   ├── pyproject.toml       # Python dependencies managed with uv
 │   ├── start_tray.bat       # Silent launcher with system tray icon (recommended)
 │   ├── start_background.bat # Background server launcher
 │   ├── stop_server.bat      # Stop background server helper
 │   └── start_server.bat     # Classic console launcher
-├── extension/
-│   ├── manifest.json        # Chrome Extension Manifest V3
-│   ├── background.js        # Service worker (3s capture, context menu, shortcut, YouTube)
-│   ├── content.js           # Cleaned structure-aware DOM extraction, PDF & video detection
-│   ├── timeline.html        # Main UI (Timeline, Timebar, Search, RAG, Model Manager, Settings)
-│   ├── timeline.js          # UI logic
-│   ├── styles.css           # Clean light theme with blue accents (100% offline)
-│   └── icons/               # Extension icons
-└── README.md
+├── extension/               # Chrome / Edge / Brave / Opera / Vivaldi (Manifest V3)
+├── extension_firefox/       # Mozilla Firefox (Manifest V3)
+└── installer/               # Inno Setup script & icon (Flashback_Setup_v0.6.exe)
 ```
 
 ### Single Data Directory (`STORAGE_DIR`)
@@ -84,7 +82,8 @@ By default, all personal data is stored in `D:\Flashback\` (or `%USERPROFILE%\Fl
 
 ### 2. Download and Start the Backend
 
-1. Clone this repository (`git clone https://github.com/chemce/Flashback.git`) or download **`Flashback_v0.5.zip`** from [Releases](https://github.com/chemce/Flashback/releases) and unzip it into a folder of your choice (e.g., `C:\Apps\Flashback` or `Desktop\Flashback`).
+1. **Option A (Recommended on Windows):** Download and run **`Flashback_Setup_v0.6.exe`** from [Releases](https://github.com/chemce/Flashback/releases) — installs to `C:\Flashback`, bundles Python + built-in AI engine, creates Desktop shortcuts, and opens an animated extension guide.
+2. **Option B (From source):** Clone this repository (`git clone https://github.com/chemce/Flashback.git`) into a folder of your choice.
 2. Double-click **`backend\start_tray.bat`** (recommended, runs silently in the system tray) or **`backend\start_server.bat`**.
    - On first launch, `uv` automatically installs Python and dependencies into `backend\.venv`.
    - Once ready, the **Flashback** icon appears in the Windows system tray (bottom-right, near the clock).

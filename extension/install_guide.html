@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Activer Flashback dans Chrome</title>
+  <link rel="icon" type="image/png" href="icons/icon32.png" />
+  <style>
+    :root {
+      --bg: #f4f7fb;
+      --surface: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --primary-soft: #eff6ff;
+      --primary-border: #bfdbfe;
+      --border: #e2e8f0;
+      --ok: #16a34a;
+      --ok-soft: #f0fdf4;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top, #e8f0fe 0%, var(--bg) 52%);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+
+    .wizard {
+      width: 100%;
+      max-width: 680px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.08);
+      overflow: hidden;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 20px 26px;
+      border-bottom: 1px solid var(--border);
+      background: #fafcff;
+    }
+
+    .header img {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+    }
+
+    .header h1 {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .header p {
+      font-size: 13px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .stepper {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 18px 26px 0;
+    }
+
+    .step-dot {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .step-num {
+      width: 26px;
+      height: 26px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      transition: all 0.25s ease;
+    }
+
+    .step-dot.active { color: var(--primary); }
+    .step-dot.active .step-num {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+      box-shadow: 0 0 0 4px var(--primary-soft);
+    }
+    .step-dot.done .step-num {
+      background: var(--ok);
+      border-color: var(--ok);
+      color: #fff;
+    }
+
+    .step-line {
+      width: 44px;
+      height: 2px;
+      background: var(--border);
+      border-radius: 2px;
+      transition: background 0.3s ease;
+    }
+    .step-line.done { background: var(--ok); }
+
+    .body {
+      padding: 24px 26px 18px;
+    }
+
+    .step-panel {
+      display: none;
+      animation: fadeSlide 0.35s ease;
+    }
+    .step-panel.active { display: block; }
+
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .stage {
+      height: 210px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 20px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    /* Mock Chrome Window */
+    .mock-chrome {
+      width: 84%;
+      max-width: 460px;
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 12px;
+      box-shadow: 0 10px 24px rgba(15, 23, 42, 0.08);
+      overflow: hidden;
+    }
+
+    .mock-bar {
+      background: #f1f5f9;
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      border-bottom: 1px solid #e2e8f0;
+    }
+
+    .dots { display: flex; gap: 5px; }
+    .dots span { width: 8px; height: 8px; border-radius: 50%; background: #cbd5e1; }
+
+    .mock-url {
+      flex: 1;
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 12px;
+      font-family: Consolas, monospace;
+      color: #334155;
+    }
+
+    .mock-content {
+      padding: 18px 18px 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      position: relative;
+    }
+
+    .mock-label {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    /* Step 1 Toggle Animation */
+    .toggle-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #334155;
+    }
+
+    .toggle {
+      width: 44px;
+      height: 24px;
+      border-radius: 999px;
+      background: #cbd5e1;
+      position: relative;
+      animation: toggleBg 2.4s infinite ease-in-out;
+    }
+    .toggle::after {
+      content: "";
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+      animation: toggleKnob 2.4s infinite ease-in-out;
+    }
+    @keyframes toggleBg {
+      0%, 28% { background: #cbd5e1; }
+      42%, 85% { background: var(--primary); }
+      100% { background: #cbd5e1; }
+    }
+    @keyframes toggleKnob {
+      0%, 28% { transform: translateX(0); }
+      42%, 85% { transform: translateX(20px); }
+      100% { transform: translateX(0); }
+    }
+
+    /* Step 2 Button Click Animation */
+    .mock-btn {
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1.5px solid var(--primary);
+      background: var(--primary-soft);
+      color: var(--primary);
+      font-size: 12.5px;
+      font-weight: 700;
+      animation: btnPulse 2.4s infinite ease-in-out;
+    }
+    @keyframes btnPulse {
+      0%, 30%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); }
+      48% { transform: scale(0.95); box-shadow: 0 0 0 10px rgba(37, 99, 235, 0.18); }
+      65% { transform: scale(1); box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); }
+    }
+
+    /* Animated Cursor */
+    .cursor {
+      position: absolute;
+      width: 24px;
+      height: 24px;
+      pointer-events: none;
+      filter: drop-shadow(0 3px 4px rgba(0, 0, 0, 0.25));
+    }
+    .cursor-step1 {
+      right: 16px;
+      bottom: 6px;
+      animation: cur1 2.4s infinite ease-in-out;
+    }
+    @keyframes cur1 {
+      0% { transform: translate(34px, 34px); }
+      30%, 50% { transform: translate(-2px, -16px); }
+      60% { transform: translate(-2px, -16px) scale(0.86); }
+      75%, 100% { transform: translate(-2px, -16px); }
+    }
+    .cursor-step2 {
+      left: 110px;
+      bottom: 2px;
+      animation: cur2 2.4s infinite ease-in-out;
+    }
+    @keyframes cur2 {
+      0% { transform: translate(110px, 28px); }
+      30%, 45% { transform: translate(0, -14px); }
+      52% { transform: translate(0, -14px) scale(0.84); }
+      70%, 100% { transform: translate(0, -14px); }
+    }
+
+    /* Step 3 Folder Animation */
+    .folder-card {
+      width: 84%;
+      max-width: 440px;
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 12px;
+      padding: 18px;
+      box-shadow: 0 10px 24px rgba(15, 23, 42, 0.08);
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .folder-item {
+      flex: 1;
+      border: 2px solid var(--primary);
+      background: var(--primary-soft);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      animation: folderPop 2.4s infinite ease-in-out;
+    }
+    @keyframes folderPop {
+      0%, 20%, 100% { transform: scale(1); }
+      45%, 75% { transform: scale(1.02); box-shadow: 0 6px 18px rgba(37, 99, 235, 0.18); }
+    }
+    .folder-path {
+      font-family: Consolas, monospace;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--primary);
+    }
+    .folder-sub { font-size: 11.5px; color: var(--muted); }
+    .ok-badge {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: var(--ok);
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 16px;
+      animation: checkBounce 2.4s infinite ease-in-out;
+    }
+    @keyframes checkBounce {
+      0%, 30% { transform: scale(0.75); opacity: 0.5; }
+      45%, 85% { transform: scale(1.05); opacity: 1; }
+      100% { transform: scale(0.75); opacity: 0.5; }
+    }
+
+    h2 {
+      font-size: 19px;
+      margin-bottom: 8px;
+      letter-spacing: -0.01em;
+    }
+
+    .desc {
+      font-size: 14px;
+      line-height: 1.55;
+      color: #334155;
+      margin-bottom: 14px;
+    }
+
+    .copy-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      margin-bottom: 10px;
+    }
+
+    .copy-box code {
+      font-family: Consolas, monospace;
+      font-size: 13px;
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .btn {
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      padding: 9px 16px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn:hover { background: #f8fafc; border-color: #cbd5e1; }
+    .btn-sm { padding: 6px 11px; font-size: 12px; }
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-ok {
+      background: var(--ok);
+      border-color: var(--ok);
+      color: #fff;
+    }
+    .btn-ok:hover { background: #15803d; }
+
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 26px 22px;
+      border-top: 1px solid var(--border);
+      background: #fafcff;
+    }
+
+    .footer-right { display: flex; gap: 10px; }
+    .hint {
+      font-size: 12.5px;
+      color: var(--ok);
+      font-weight: 600;
+      min-height: 18px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wizard">
+    <div class="header">
+      <img src="icon-512.png" alt="Flashback" />
+      <div>
+        <h1>Activer Flashback dans Chrome</h1>
+        <p>3 étapes rapides (5 secondes) pour terminer l'installation.</p>
+      </div>
+    </div>
+
+    <div class="stepper">
+      <div class="step-dot active" data-go="1"><span class="step-num">1</span><span>Mode développeur</span></div>
+      <div class="step-line" id="line1"></div>
+      <div class="step-dot" data-go="2"><span class="step-num">2</span><span>Charger l'extension</span></div>
+      <div class="step-line" id="line2"></div>
+      <div class="step-dot" data-go="3"><span class="step-num">3</span><span>Choisir le dossier</span></div>
+    </div>
+
+    <div class="body">
+      <!-- STEP 1 -->
+      <section class="step-panel active" data-step="1">
+        <div class="stage">
+          <div class="mock-chrome">
+            <div class="mock-bar">
+              <div class="dots"><span></span><span></span><span></span></div>
+              <div class="mock-url">chrome://extensions/</div>
+            </div>
+            <div class="mock-content">
+              <span class="mock-label">Extensions</span>
+              <div class="toggle-wrap">
+                <span>Mode développeur</span>
+                <div class="toggle"></div>
+              </div>
+              <svg class="cursor cursor-step1" viewBox="0 0 24 24" fill="#0f172a" stroke="#fff" stroke-width="1.5">
+                <path d="M4 3l16 9-7 2-3 7L4 3z" />
+              </svg>
+            </div>
+          </div>
+        </div>
+        <h2>Étape 1 : Ouvrir les extensions et activer le mode développeur</h2>
+        <p class="desc">Copiez l'adresse ci-dessous dans une nouvelle barre d'adresse Chrome, puis activez l'interrupteur <strong>Mode développeur</strong> en haut à droite.</p>
+        <div class="copy-box">
+          <code>chrome://extensions/</code>
+          <button class="btn btn-sm" type="button" data-copy="chrome://extensions/">Copier</button>
+        </div>
+      </section>
+
+      <!-- STEP 2 -->
+      <section class="step-panel" data-step="2">
+        <div class="stage">
+          <div class="mock-chrome">
+            <div class="mock-bar">
+              <div class="dots"><span></span><span></span><span></span></div>
+              <div class="mock-url">chrome://extensions/</div>
+            </div>
+            <div class="mock-content" style="justify-content: flex-start; gap: 14px;">
+              <div class="mock-btn">Charger l'extension non empaquetée</div>
+              <svg class="cursor cursor-step2" viewBox="0 0 24 24" fill="#0f172a" stroke="#fff" stroke-width="1.5">
+                <path d="M4 3l16 9-7 2-3 7L4 3z" />
+              </svg>
+            </div>
+          </div>
+        </div>
+        <h2>Étape 2 : Cliquer sur « Charger l'extension non empaquetée »</h2>
+        <p class="desc">Une fois le mode développeur activé, un bouton apparaît en haut à gauche. Cliquez sur <strong>Charger l'extension non empaquetée</strong>.</p>
+      </section>
+
+      <!-- STEP 3 -->
+      <section class="step-panel" data-step="3">
+        <div class="stage">
+          <div class="folder-card">
+            <div class="folder-item">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="#2563eb" opacity="0.9">
+                <path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"/>
+              </svg>
+              <div>
+                <div class="folder-path">C:\Flashback\extension</div>
+                <div class="folder-sub">Cliquez sur « Sélectionner un dossier »</div>
+              </div>
+            </div>
+            <div class="ok-badge">✓</div>
+          </div>
+        </div>
+        <h2>Étape 3 : Sélectionner le dossier <code>C:\Flashback\extension</code></h2>
+        <p class="desc">Choisissez le dossier ci-dessous (il a été ouvert automatiquement par l'installeur), puis cliquez sur <strong>Sélectionner un dossier</strong>. C'est terminé !</p>
+        <div class="copy-box">
+          <code id="extPathCode">C:\Flashback\extension</code>
+          <button class="btn btn-sm" type="button" data-copy="C:\Flashback\extension">Copier le chemin</button>
+        </div>
+      </section>
+
+      <div class="hint" id="copyHint"></div>
+    </div>
+
+    <div class="footer">
+      <button class="btn" id="prevBtn" type="button" style="visibility: hidden;">← Précédent</button>
+      <div class="footer-right">
+        <button class="btn btn-primary" id="nextBtn" type="button">Suivant →</button>
+        <button class="btn btn-ok" id="doneBtn" type="button" style="display: none;">Terminer</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let current = 1;
+    const total = 3;
+    const panels = document.querySelectorAll(".step-panel");
+    const dots = document.querySelectorAll(".step-dot");
+    const line1 = document.getElementById("line1");
+    const line2 = document.getElementById("line2");
+    const prevBtn = document.getElementById("prevBtn");
+    const nextBtn = document.getElementById("nextBtn");
+    const doneBtn = document.getElementById("doneBtn");
+    const copyHint = document.getElementById("copyHint");
+
+    function render() {
+      panels.forEach((p) => p.classList.toggle("active", Number(p.dataset.step) === current));
+      dots.forEach((d) => {
+        const s = Number(d.dataset.go);
+        d.classList.toggle("active", s === current);
+        d.classList.toggle("done", s < current);
+      });
+      line1.classList.toggle("done", current > 1);
+      line2.classList.toggle("done", current > 2);
+      prevBtn.style.visibility = current === 1 ? "hidden" : "visible";
+      nextBtn.style.display = current < total ? "inline-flex" : "none";
+      doneBtn.style.display = current === total ? "inline-flex" : "none";
+      copyHint.textContent = "";
+    }
+
+    prevBtn.addEventListener("click", () => { if (current > 1) { current--; render(); } });
+    nextBtn.addEventListener("click", () => { if (current < total) { current++; render(); } });
+    doneBtn.addEventListener("click", () => window.close());
+    dots.forEach((d) => d.addEventListener("click", () => { current = Number(d.dataset.go); render(); }));
+
+    document.querySelectorAll("[data-copy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const val = btn.getAttribute("data-copy");
+        try {
+          await navigator.clipboard.writeText(val);
+          copyHint.textContent = "Copié : " + val;
+        } catch {
+          copyHint.textContent = "Sélectionnez et copiez : " + val;
+        }
+      });
+    });
+
+    render();
+  </script>
+</body>
+</html>

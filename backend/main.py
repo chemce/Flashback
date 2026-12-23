@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -44,6 +45,8 @@ from lmstudio_client import (
     describe_frame_vlm,
     describe_web_image_vlm,
     expand_query_multilingual,
+    extract_image_search_query_vlm,
+    extract_text_ocr_vlm,
     get_embeddings,
     get_last_vlm_error,
     get_single_embedding,
@@ -55,6 +58,13 @@ from lmstudio_client import (
     structure_page_text_llm,
 )
 from local_engine import LocalEngineError, LocalEngineManager, MODEL_BY_ID
+from ocr_engine import clean_ocr_text, extract_text_from_image_b64, extract_text_from_image_path
+from updater import (
+    check_for_app_update,
+    launch_downloaded_installer,
+    start_update_download,
+)
+from visual_search import compute_visual_vector_from_b64
 from youtube_handler import (
     chunk_transcript_entries,
     fetch_and_chunk_transcript,
@@ -151,7 +161,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^(chrome-extension://.*|https?://(localhost|127\.0\.0\.1)(:\d+)?)$",
+    allow_origin_regex=r"^(chrome-extension://.*|moz-extension://.*|extension://.*|https?://(localhost|127\.0\.0\.1)(:\d+)?)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -206,6 +216,17 @@ class SearchRequest(BaseModel):
     multilingual: bool = True
 
 
+class ImageSearchRequest(BaseModel):
+    image_base64: str
+    date_filter: str = "all"
+    type_filter: str = "all"
+    domain_filter: str = ""
+    tag_filter: str = "all"
+    date_from: str | None = None
+    date_to: str | None = None
+    limit: int = Field(default=30, ge=1, le=100)
+
+
 class AskRequest(BaseModel):
     question: str
     date_filter: str = "all"
@@ -225,6 +246,8 @@ class SettingsUpdateRequest(BaseModel):
     chat_model: str | None = None
     vlm_enabled: bool | None = None
     vlm_model: str | None = None
+    ocr_enabled: bool | None = None
+    ocr_model: str | None = None
     fast_ai_mode: bool | None = None
     ai_structuring_enabled: bool | None = None
     excluded_domains: list[str] | None = None
@@ -426,6 +449,67 @@ async def _run_embedding_job(rows: list[dict[str, Any]]) -> None:
         state.reindex.last_completed_at = datetime.now(timezone.utc).isoformat()
 
 
+async def _extract_ocr_text(
+    state: AppState,
+    *,
+    image_b64: str | None = None,
+    image_path: Path | None = None,
+) -> str:
+    """Extract text from image using either built-in Windows OCR or a downloaded OCR/VLM model."""
+    selected = (state.config.ocr_model or "windows-ocr").strip()
+    if selected and selected != "windows-ocr":
+        b64 = image_b64
+        if not b64 and image_path and image_path.is_file():
+            b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+        if b64:
+            spec = MODEL_BY_ID.get(selected)
+            try:
+                if spec and state.engine.is_model_installed(selected) and _can_use_builtin(state, "ocr"):
+                    url = await state.engine.ensure_model_running("gen", selected)
+                    raw = await extract_text_ocr_vlm(url, b64, selected)
+                    cleaned = clean_ocr_text(raw)
+                    if cleaned:
+                        return cleaned
+            except Exception:
+                pass
+    if image_path is not None:
+        return await asyncio.to_thread(extract_text_from_image_path, image_path)
+    if image_b64:
+        return await asyncio.to_thread(extract_text_from_image_b64, image_b64)
+    return ""
+
+
+async def _run_ocr_enrich_job(targets: list[dict[str, Any]]) -> None:
+    state = get_state()
+    try:
+        for idx, cap in enumerate(targets):
+            img_rel = str(cap.get("image_path") or "").strip()
+            img_path = state.db.images_dir / img_rel if img_rel else None
+            if not img_path or not img_path.is_file():
+                state.db.mark_ocr_status(int(cap["id"]), 1)
+                state.reindex.done = idx + 1
+                continue
+
+            ocr_txt = await _extract_ocr_text(state, image_path=img_path)
+            if ocr_txt:
+                embed_input = f"{cap.get('title') or ''}\n[Texte image (OCR)]\n{ocr_txt}".strip()
+                vec = await _embed_single(state, embed_input)
+                state.db.add_ocr_text_to_capture(
+                    int(cap["id"]),
+                    ocr_txt,
+                    vec,
+                    state.config.embedding_model if vec is not None else None,
+                )
+            else:
+                state.db.mark_ocr_status(int(cap["id"]), 1)
+
+            state.reindex.done = idx + 1
+            await asyncio.sleep(0)
+    finally:
+        state.reindex.running = False
+        state.reindex.last_completed_at = datetime.now(timezone.utc).isoformat()
+
+
 async def _run_structure_all_job(
     targets: list[dict[str, Any]], chat_model: str, chat_url: str
 ) -> None:
@@ -605,6 +689,67 @@ async def _run_vlm_enrich_job(targets: list[dict[str, Any]], vlm_model: str, vlm
             else:
                 state.reindex.errors += 1
                 state.reindex.last_error = get_last_vlm_error() or "Échec de description VLM."
+
+            state.reindex.done = idx + 1
+            await asyncio.sleep(0)
+    finally:
+        state.reindex.running = False
+        state.reindex.last_completed_at = datetime.now(timezone.utc).isoformat()
+
+
+async def _extract_ocr_text(
+    state: AppState,
+    *,
+    image_b64: str | None = None,
+    image_path: Path | None = None,
+) -> str:
+    """Extract text from image using either built-in Windows OCR or a downloaded OCR/VLM model."""
+    selected = (state.config.ocr_model or "windows-ocr").strip()
+    if selected and selected != "windows-ocr":
+        b64 = image_b64
+        if not b64 and image_path and image_path.is_file():
+            b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+        if b64:
+            spec = MODEL_BY_ID.get(selected)
+            try:
+                if spec and state.engine.is_model_installed(selected) and _can_use_builtin(state, "ocr"):
+                    url = await state.engine.ensure_model_running("gen", selected)
+                    raw = await extract_text_ocr_vlm(url, b64, selected)
+                    cleaned = clean_ocr_text(raw)
+                    if cleaned:
+                        return cleaned
+            except Exception:
+                pass
+    if image_path is not None:
+        return await asyncio.to_thread(extract_text_from_image_path, image_path)
+    if image_b64:
+        return await asyncio.to_thread(extract_text_from_image_b64, image_b64)
+    return ""
+
+
+async def _run_ocr_enrich_job(targets: list[dict[str, Any]]) -> None:
+    state = get_state()
+    try:
+        for idx, cap in enumerate(targets):
+            img_rel = str(cap.get("image_path") or "").strip()
+            img_path = state.db.images_dir / img_rel if img_rel else None
+            if not img_path or not img_path.is_file():
+                state.db.mark_ocr_status(int(cap["id"]), 1)
+                state.reindex.done = idx + 1
+                continue
+
+            ocr_txt = await _extract_ocr_text(state, image_path=img_path)
+            if ocr_txt:
+                embed_input = f"{cap.get('title') or ''}\n[Texte image (OCR)]\n{ocr_txt}".strip()
+                vec = await _embed_single(state, embed_input)
+                state.db.add_ocr_text_to_capture(
+                    int(cap["id"]),
+                    ocr_txt,
+                    vec,
+                    state.config.embedding_model if vec is not None else None,
+                )
+            else:
+                state.db.mark_ocr_status(int(cap["id"]), 1)
 
             state.reindex.done = idx + 1
             await asyncio.sleep(0)
@@ -835,6 +980,7 @@ async def _smart_hybrid_search(
     date_to: str | None = None,
     limit: int,
     multilingual: bool = True,
+    seed_queries: list[str] | None = None,
     lm_info: dict[str, Any] | None = None,
     on_stage: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
@@ -842,15 +988,33 @@ async def _smart_hybrid_search(
     clean_q, parsed_site = extract_site_filter_from_query(raw_q)
     effective_domain = (domain_filter or parsed_site or "").strip()
 
+    seed_list = [s.strip() for s in (seed_queries or []) if s and s.strip() and s.strip().lower() != clean_q.lower()]
     query_vec = None
-    if clean_q:
+    seed_vecs: list[Any] = [None] * len(seed_list)
+
+    if clean_q and seed_list:
+        if on_stage:
+            await on_stage("embedding", "Vectorisation de la requête...")
+        try:
+            all_vecs, _ = await _embed_batch(state, [clean_q, *seed_list], batch_size=12)
+            query_vec = all_vecs[0] if all_vecs else None
+            seed_vecs = all_vecs[1:] if len(all_vecs) > 1 else seed_vecs
+        except LMStudioError:
+            pass
+    elif clean_q:
         if on_stage:
             await on_stage("embedding", "Vectorisation de la requête...")
         query_vec = await _embed_single(state, clean_q)
+    elif seed_list:
+        try:
+            seed_vecs, _ = await _embed_batch(state, seed_list, batch_size=8)
+        except LMStudioError:
+            pass
 
     if on_stage:
         await on_stage("matching", "Traitement et recherche hybride...")
 
+    initial_extra = list(zip(seed_list, seed_vecs)) if seed_list else None
     res = state.db.search_hybrid(
         query=clean_q,
         query_vec=query_vec,
@@ -862,8 +1026,9 @@ async def _smart_hybrid_search(
         date_from=date_from,
         date_to=date_to,
         limit=limit,
+        extra_queries=initial_extra,
     )
-    expanded_queries: list[str] = []
+    expanded_queries: list[str] = list(seed_list)
 
     if clean_q and multilingual:
         db_langs = state.db.detect_db_languages()
@@ -888,19 +1053,24 @@ async def _smart_hybrid_search(
             if chat_model and chat_url:
                 if on_stage:
                     await on_stage("expanding", "Affinage multilingue & tolérance fautes...")
-                expanded_queries = await expand_query_multilingual(
+                llm_variants = await expand_query_multilingual(
                     chat_url,
                     clean_q,
                     db_langs or ["français", "anglais", "arabe"],
                     chat_model,
                     fast_mode=state.config.fast_ai_mode,
                 )
-                if expanded_queries:
-                    exp_vecs: list[Any] = [None] * len(expanded_queries)
+                if llm_variants:
+                    llm_vecs: list[Any] = [None] * len(llm_variants)
                     try:
-                        exp_vecs, _ = await _embed_batch(state, expanded_queries, batch_size=8)
+                        llm_vecs, _ = await _embed_batch(state, llm_variants, batch_size=8)
                     except LMStudioError:
                         pass
+                    merged_extra = [
+                        *(initial_extra or []),
+                        *list(zip(llm_variants, llm_vecs)),
+                    ]
+                    expanded_queries.extend(llm_variants)
                     res = state.db.search_hybrid(
                         query=clean_q,
                         query_vec=query_vec,
@@ -912,7 +1082,7 @@ async def _smart_hybrid_search(
                         date_from=date_from,
                         date_to=date_to,
                         limit=limit,
-                        extra_queries=list(zip(expanded_queries, exp_vecs)),
+                        extra_queries=merged_extra,
                     )
 
     res["lmstudio_online"] = query_vec is not None
@@ -1109,6 +1279,18 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
         if embed_warmup_task is not None:
             await asyncio.gather(embed_warmup_task, return_exceptions=True)
 
+    ocr_used = False
+    if (
+        state.config.ocr_enabled
+        and payload.image_base64
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        ocr_text = await _extract_ocr_text(state, image_b64=payload.image_base64)
+        if ocr_text:
+            ocr_used = True
+            ocr_block = f"[Texte image (OCR)]\n{ocr_text}"
+            clean_text = f"{clean_text}\n\n{ocr_block}".strip() if clean_text else ocr_block
+
     structured_text, replaced_original = await _maybe_structure_text(
         state,
         effective_title or payload.url,
@@ -1176,6 +1358,7 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
         image_b64=payload.image_base64,
         embedding_model=embedding_model_used,
         vlm_status=web_vlm_status,
+        ocr_status=1 if (ocr_used or not payload.image_base64 or not state.config.ocr_enabled) else 0,
         is_image_page=effective_is_image_page,
         is_video_page=is_video_target,
     )
@@ -1186,6 +1369,7 @@ async def capture_page(payload: CaptureRequest) -> dict[str, Any]:
         "chunks_count": len(chunks_data),
         "pending_embedding": pending_embedding,
         "vlm_used": vlm_used,
+        "ocr_used": ocr_used,
     }
 
 
@@ -1391,6 +1575,151 @@ async def search(payload: SearchRequest) -> dict[str, Any]:
         limit=payload.limit,
         multilingual=payload.multilingual,
     )
+
+
+@app.post("/api/search/image")
+async def search_by_image_endpoint(payload: ImageSearchRequest) -> dict[str, Any]:
+    state = get_state()
+
+    # Run visual feature vector, embedding server warmup, fast Windows OCR, and VLM analysis concurrently
+    async def _run_visual() -> Any:
+        return await asyncio.to_thread(compute_visual_vector_from_b64, payload.image_base64)
+
+    async def _warmup_embed() -> None:
+        if _can_use_builtin(state, "embedding") and not os.environ.get("PYTEST_CURRENT_TEST"):
+            e_id = state.engine.pick_local_model("embedding", state.config.embedding_model)
+            if e_id:
+                try:
+                    await state.engine.ensure_model_running("embed", e_id)
+                except Exception:
+                    pass
+
+    async def _run_fast_ocr() -> str:
+        if not state.config.ocr_enabled or os.environ.get("PYTEST_CURRENT_TEST"):
+            return ""
+        if (state.config.ocr_model or "windows-ocr") != "windows-ocr":
+            return ""
+        return await _extract_ocr_text(state, image_b64=payload.image_base64)
+
+    async def _run_vlm() -> tuple[str, list[str]]:
+        try:
+            vlm_url, vlm_model, _ = await _resolve_vlm_endpoint(state)
+        except LocalEngineError:
+            return "", []
+        if not vlm_url or not vlm_model:
+            return "", []
+        vlm_info = await extract_image_search_query_vlm(
+            vlm_url,
+            payload.image_base64,
+            vlm_model,
+            fast_mode=state.config.fast_ai_mode,
+        )
+        return str(vlm_info.get("context") or "").strip(), list(vlm_info.get("keywords") or [])
+
+    q_vec, _warmup, ocr_text, (vlm_context, vlm_keywords) = await asyncio.gather(
+        _run_visual(),
+        _warmup_embed(),
+        _run_fast_ocr(),
+        _run_vlm(),
+    )
+    if q_vec is None:
+        raise HTTPException(status_code=400, detail="Image invalide ou illisible.")
+
+    # Fallback to downloaded OCR model only if VLM gave no context and Windows OCR wasn't used
+    if (
+        not vlm_context
+        and not vlm_keywords
+        and not ocr_text
+        and state.config.ocr_enabled
+        and (state.config.ocr_model or "windows-ocr") != "windows-ocr"
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        ocr_text = await _extract_ocr_text(state, image_b64=payload.image_base64)
+
+    # 3. Semantic + keyword search from VLM context + top keywords + OCR (single batch embed, skip redundant LLM expansion)
+    semantic_results: list[dict[str, Any]] = []
+    primary_query = vlm_context or (vlm_keywords[0] if vlm_keywords else "")
+    seed_terms: list[str] = []
+    for kw in vlm_keywords[:5]:
+        if kw and kw.lower() != primary_query.lower():
+            seed_terms.append(kw)
+    if ocr_text:
+        clean_ocr_line = " ".join(ocr_text.split())[:100]
+        if clean_ocr_line and clean_ocr_line.lower() != primary_query.lower():
+            seed_terms.append(clean_ocr_line)
+
+    semantic_online = False
+    if primary_query:
+        sem_res = await _smart_hybrid_search(
+            state,
+            query=primary_query,
+            seed_queries=seed_terms,
+            date_filter=payload.date_filter,
+            type_filter=payload.type_filter,
+            domain_filter=payload.domain_filter,
+            tag_filter=payload.tag_filter,
+            date_from=payload.date_from,
+            date_to=payload.date_to,
+            limit=payload.limit,
+            multilingual=False,
+        )
+        semantic_results = list(sem_res.get("results") or [])
+        semantic_online = bool(sem_res.get("lmstudio_online"))
+
+    # 4. Pixel visual similarity (only embed OCR when VLM produced no semantic query)
+    ocr_vec = await _embed_single(state, ocr_text[:300]) if (ocr_text and not primary_query) else None
+    vis_res = state.db.search_by_image(
+        query_vec=q_vec,
+        ocr_text="" if primary_query else ocr_text,
+        ocr_embedding=ocr_vec,
+        embedding_model=state.config.embedding_model,
+        date_filter=payload.date_filter,
+        type_filter=payload.type_filter,
+        domain_filter=payload.domain_filter,
+        tag_filter=payload.tag_filter,
+        date_from=payload.date_from,
+        date_to=payload.date_to,
+        limit=payload.limit,
+        min_visual_score=0.58 if semantic_results else 0.22,
+    )
+
+    # 5. Fuse semantic VLM results + pixel visual matches
+    merged_by_cap: dict[int, dict[str, Any]] = {}
+    for item in semantic_results:
+        cid = int(item["capture_id"])
+        copy_item = dict(item)
+        copy_item["match_type"] = "vlm+semantic"
+        merged_by_cap[cid] = copy_item
+
+    for item in vis_res.get("results") or []:
+        cid = int(item["capture_id"])
+        vis_score = float(item.get("score") or 0.0)
+        if cid in merged_by_cap:
+            existing = merged_by_cap[cid]
+            existing["score"] = round(
+                min(1.0, max(float(existing.get("score") or 0.0), vis_score) + (0.10 if vis_score >= 0.72 else 0.0)),
+                4,
+            )
+            existing["match_type"] = "vlm+visual"
+        else:
+            merged_by_cap[cid] = dict(item)
+
+    ordered = sorted(
+        merged_by_cap.values(),
+        key=lambda x: (float(x.get("score") or 0.0), str(x.get("created_at") or "")),
+        reverse=True,
+    )[: payload.limit]
+
+    return {
+        "results": ordered,
+        "count": len(ordered),
+        "ocr_text": ocr_text,
+        "vlm_context": vlm_context,
+        "vlm_keywords": vlm_keywords,
+        "vlm_used": bool(vlm_context or vlm_keywords),
+        "lmstudio_online": semantic_online or bool(vis_res.get("semantic_used")),
+        "query_type": "visual",
+    }
 
 
 async def _stream_with_stages(
@@ -1977,6 +2306,27 @@ async def trigger_vlm_enrich() -> dict[str, Any]:
     return {"status": "started", "reindex": state.reindex.to_dict()}
 
 
+@app.post("/api/ocr-enrich")
+async def trigger_ocr_enrich() -> dict[str, Any]:
+    state = get_state()
+    if state.reindex.running:
+        return {"status": "already_running", "reindex": state.reindex.to_dict()}
+
+    targets = state.db.get_captures_needing_ocr(limit=500)
+    if not targets:
+        return {"status": "nothing_to_do", "reindex": state.reindex.to_dict()}
+
+    state.reindex.running = True
+    state.reindex.mode = "ocr"
+    state.reindex.done = 0
+    state.reindex.total = len(targets)
+    state.reindex.current_model = state.config.ocr_model or "Windows OCR"
+    state.reindex.errors = 0
+    state.reindex.last_error = None
+    state.reindex_task = asyncio.create_task(_run_ocr_enrich_job(targets))
+    return {"status": "started", "reindex": state.reindex.to_dict()}
+
+
 @app.post("/api/structure-all")
 async def trigger_structure_all() -> dict[str, Any]:
     state = get_state()
@@ -2038,6 +2388,8 @@ async def list_local_models() -> dict[str, Any]:
         "chat": state.config.chat_model,
         "vlm": state.config.vlm_model,
         "vlm_enabled": state.config.vlm_enabled,
+        "ocr": state.config.ocr_model or "windows-ocr",
+        "ocr_enabled": state.config.ocr_enabled,
     }
     return status
 
@@ -2090,6 +2442,9 @@ async def download_local_models(payload: DownloadModelsRequest) -> dict[str, Any
             if "vlm" in caps:
                 cfg.vlm_model = mid
                 cfg.vlm_enabled = True
+            if "ocr" in caps and spec.category == "ocr":
+                cfg.ocr_model = mid
+                cfg.ocr_enabled = True
         save_config(cfg)
         state.config = cfg
 
@@ -2123,6 +2478,18 @@ async def cancel_local_download(payload: LocalModelActionRequest) -> dict[str, A
 @app.post("/api/models/local/activate")
 async def activate_local_model(payload: LocalModelActionRequest) -> dict[str, Any]:
     state = get_state()
+    if payload.model_id == "windows-ocr":
+        cfg = state.config.model_copy()
+        cfg.ocr_model = "windows-ocr"
+        cfg.ocr_enabled = True
+        save_config(cfg)
+        state.config = cfg
+        return {
+            "status": "activated",
+            "settings": cfg.model_dump(),
+            "stats": state.db.get_stats(cfg.embedding_model),
+        }
+
     spec = MODEL_BY_ID.get(payload.model_id)
     if not spec or not state.engine.is_model_installed(payload.model_id):
         raise HTTPException(status_code=404, detail="Modèle local introuvable ou non téléchargé.")
@@ -2138,6 +2505,9 @@ async def activate_local_model(payload: LocalModelActionRequest) -> dict[str, An
     if "vlm" in caps:
         cfg.vlm_model = spec.id
         cfg.vlm_enabled = True
+    if "ocr" in caps and spec.category == "ocr":
+        cfg.ocr_model = spec.id
+        cfg.ocr_enabled = True
     save_config(cfg)
     state.config = cfg
     return {
@@ -2193,6 +2563,10 @@ async def update_settings(payload: SettingsUpdateRequest) -> dict[str, Any]:
         cfg.vlm_enabled = payload.vlm_enabled
     if payload.vlm_model is not None:
         cfg.vlm_model = payload.vlm_model.strip()
+    if payload.ocr_enabled is not None:
+        cfg.ocr_enabled = payload.ocr_enabled
+    if payload.ocr_model is not None:
+        cfg.ocr_model = payload.ocr_model.strip() or "windows-ocr"
     if payload.fast_ai_mode is not None:
         cfg.fast_ai_mode = payload.fast_ai_mode
     if payload.ai_structuring_enabled is not None:
@@ -2260,6 +2634,23 @@ async def reset_database() -> dict[str, Any]:
         "removed_files": res["removed_files"],
         "stats": state.db.get_stats(state.config.embedding_model),
     }
+
+
+@app.get("/api/app-update")
+async def get_app_update(force: bool = Query(default=False)) -> dict[str, Any]:
+    state = get_state()
+    return await check_for_app_update(Path(state.config.storage_dir), force=force)
+
+
+@app.post("/api/app-update/download")
+async def download_app_update() -> dict[str, Any]:
+    state = get_state()
+    return await start_update_download(Path(state.config.storage_dir))
+
+
+@app.post("/api/app-update/install")
+async def install_app_update() -> dict[str, Any]:
+    return launch_downloaded_installer()
 
 
 @app.get("/api/images/{filename}")
@@ -2402,7 +2793,11 @@ async def openai_embeddings(request: Request) -> Response:
 # Web UI Hosting (http://127.0.0.1:8765/)
 # ---------------------------------------------------------------------------
 
-_EXTENSION_DIR = Path(__file__).resolve().parent.parent / "extension"
+_EXTENSION_DIR = (
+    Path(sys.executable).resolve().parent / "extension"
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent.parent / "extension"
+)
 
 
 def _extension_file(rel_path: str) -> Path:

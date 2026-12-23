@@ -1307,7 +1307,7 @@ def test_builtin_engine_catalog_routing_and_lifecycle(client, tmp_path: Path):
 
         lm_list = test_client.get("/api/models/local").json()
         cats = {m["category"] for m in lm_list["models"]}
-        assert cats == {"embedding", "omni", "chat", "vlm"}
+        assert cats == {"embedding", "omni", "chat", "vlm", "ocr"}
         assert lm_list["engine_installed"] is False
         rec_ids = {m["id"] for m in lm_list["models"] if m["recommended"]}
         assert rec_ids == {"bge-m3", "LFM3-VL-2B"}
@@ -1323,7 +1323,7 @@ def test_builtin_engine_catalog_routing_and_lifecycle(client, tmp_path: Path):
     assert state.engine.get_engine_binary() is not None
 
     # 3. Create simulated downloaded embedding, chat, and VLM GGUF files (>1MB)
-    for mid in ("text-embedding-nomic-embed-text-v1.5", "Qwen2.5-3B-Instruct", "SmolVLM-500M-Instruct"):
+    for mid in ("text-embedding-nomic-embed-text-v1.5", "Qwen2.5-3B-Instruct", "LFM3-VL-2B"):
         spec = local_engine.MODEL_BY_ID[mid]
         mfile = state.engine.model_file_path(spec)
         mfile.parent.mkdir(parents=True, exist_ok=True)
@@ -1342,11 +1342,11 @@ def test_builtin_engine_catalog_routing_and_lifecycle(client, tmp_path: Path):
 
     act_vlm = test_client.post(
         "/api/models/local/activate",
-        json={"model_id": "SmolVLM-500M-Instruct"},
+        json={"model_id": "LFM3-VL-2B"},
     )
     assert act_vlm.status_code == 200
     assert state.config.vlm_enabled is True
-    assert state.config.vlm_model == "SmolVLM-500M-Instruct"
+    assert state.config.vlm_model == "LFM3-VL-2B"
 
     with patch("main.list_models", return_value={"connected": False, "models": [], "error": "offline"}):
         h2 = test_client.get("/api/health").json()
@@ -1375,7 +1375,7 @@ def test_builtin_engine_catalog_routing_and_lifecycle(client, tmp_path: Path):
 
             v_url, v_mod, v_bi = await main._resolve_vlm_endpoint(state)
             assert v_bi is True and v_url == "http://127.0.0.1:8767"
-            assert v_mod == "SmolVLM-500M-Instruct"
+            assert v_mod == "LFM3-VL-2B"
 
     asyncio.run(_check_routing())
 
@@ -3004,6 +3004,194 @@ def test_arabic_definite_article_al_matching_and_cross_lingual_ranking(client):
         assert len(fr_res["results"]) >= 1
         assert fr_res["results"][0]["capture_id"] == vid_id
         assert fr_res["results"][0]["score"] >= 0.85
+
+
+def _make_colored_jpeg_b64(color: tuple[int, int, int], stripe_color: tuple[int, int, int]) -> str:
+    img = Image.new("RGB", (320, 180), color=color)
+    for x in range(40, 280):
+        for y in range(60, 120):
+            img.putpixel((x, y), stripe_color)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def test_visual_image_search_ranks_matching_image_first(client):
+    test_client, _storage = client
+    blue_img = _make_colored_jpeg_b64((20, 60, 200), (250, 250, 250))
+    orange_img = _make_colored_jpeg_b64((230, 90, 20), (15, 15, 15))
+
+    with patch("main.get_embeddings", side_effect=LMStudioError("offline")):
+        r1 = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://blue.example/page",
+                "title": "Page Bleue",
+                "text": "Contenu de la page bleue.",
+                "image_base64": blue_img,
+            },
+        )
+        r2 = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://orange.example/page",
+                "title": "Page Orange",
+                "text": "Contenu de la page orange.",
+                "image_base64": orange_img,
+            },
+        )
+    assert r1.status_code == 200 and r2.status_code == 200
+    blue_id = r1.json()["capture_id"]
+
+    res = test_client.post("/api/search/image", json={"image_base64": blue_img})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["query_type"] == "visual"
+    assert len(data["results"]) >= 1
+    assert data["results"][0]["capture_id"] == blue_id
+    assert data["results"][0]["score"] >= 0.85
+
+    # Semantic VLM image search: uploading a ball image (where only "MINSA" is printed)
+    # extracts "Ballon de volleyball" + keywords and finds a captured volleyball match
+    # even when the word "MINSA" is absent and the thumbnails look visually different.
+    with patch("main.get_embeddings", side_effect=LMStudioError("offline")):
+        match_cap = test_client.post(
+            "/api/capture",
+            json={
+                "source_type": "youtube_transcript",
+                "url": "https://www.youtube.com/watch?v=volley123",
+                "title": "Finale Championnat de Volleyball 2026 — Match complet",
+                "text": "[00:00] Résumé du match de volleyball international et meilleurs points.",
+                "image_base64": _make_colored_jpeg_b64((15, 20, 30), (35, 110, 45)),
+            },
+        )
+    assert match_cap.status_code == 200
+    volley_id = match_cap.json()["capture_id"]
+
+    ball_img = _make_colored_jpeg_b64((250, 250, 250), (240, 200, 10))
+    with (
+        patch("main._resolve_vlm_endpoint", new=AsyncMock(return_value=("http://127.0.0.1:8767", "LFM3-VL-2B", True))),
+        patch(
+            "main.extract_image_search_query_vlm",
+            new=AsyncMock(
+                return_value={
+                    "context": "Ballon de volleyball",
+                    "keywords": ["volleyball", "match de volleyball", "sport", "Minsa"],
+                }
+            ),
+        ),
+        patch("main._extract_ocr_text", new=AsyncMock(return_value="MINSA SPORT")),
+        patch("main.get_single_embedding", return_value=None),
+    ):
+        sem_img_res = test_client.post("/api/search/image", json={"image_base64": ball_img}).json()
+        assert sem_img_res["vlm_used"] is True
+        assert sem_img_res["vlm_context"] == "Ballon de volleyball"
+        assert "volleyball" in sem_img_res["vlm_keywords"]
+        assert len(sem_img_res["results"]) >= 1
+        assert sem_img_res["results"][0]["capture_id"] == volley_id
+
+
+def test_ocr_enrichment_settings_and_search(client):
+    test_client, _storage = client
+    import ocr_engine
+
+    assert ocr_engine.clean_ocr_text("a\n\n  Hello   Flashback \nHello Flashback\n!") == "Hello Flashback"
+
+    img_b64 = _make_sample_jpeg_b64(400, 225)
+    with patch("main.get_embeddings", side_effect=LMStudioError("offline")):
+        cap = test_client.post(
+            "/api/capture",
+            json={
+                "url": "https://slide.example/demo",
+                "title": "Diapositive Démo",
+                "text": "Présentation visuelle sans texte brut complet.",
+                "image_base64": img_b64,
+            },
+        )
+    assert cap.status_code == 200
+    cid = cap.json()["capture_id"]
+
+    with (
+        patch("main.extract_text_from_image_path", return_value="Architecture Quantique 2026"),
+        patch("main.get_single_embedding", return_value=None),
+    ):
+        r = test_client.post("/api/ocr-enrich")
+        assert r.status_code == 200
+        for _ in range(30):
+            st = test_client.get("/api/reindex/status").json()
+            if not st["running"]:
+                break
+            time.sleep(0.05)
+
+    det = test_client.get(f"/api/captures/{cid}").json()
+    assert "[Texte image (OCR)]" in det["full_text"]
+    assert "Architecture Quantique 2026" in det["full_text"]
+
+    # OCR text is immediately searchable
+    with patch("main.get_single_embedding", return_value=None):
+        sr = test_client.post("/api/search", json={"query": "Quantique", "multilingual": False}).json()
+        assert len(sr["results"]) == 1
+        assert sr["results"][0]["capture_id"] == cid
+
+    # Toggle ocr_enabled via /api/settings
+    upd = test_client.post("/api/settings", json={"ocr_enabled": False}).json()
+    assert upd["settings"]["ocr_enabled"] is False
+
+
+def test_multibrowser_cors_and_app_updater(client):
+    test_client, _storage = client
+    import updater
+
+    # CORS allows Firefox moz-extension:// and Chromium chrome-extension:// origins
+    for origin in ("moz-extension://1234-abcd-5678", "chrome-extension://abcdefghijklmnop"):
+        h = test_client.get("/api/health", headers={"Origin": origin})
+        assert h.status_code == 200
+        assert h.headers.get("access-control-allow-origin") == origin
+
+    assert updater.is_newer_version("v0.7", "0.6") is True
+    assert updater.is_newer_version("v0.6", "0.6") is False
+    assert updater.is_newer_version("0.6.1", "0.6") is True
+
+    class FakeReleaseResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "tag_name": "v0.7",
+                "name": "Flashback v0.7",
+                "body": "Next update",
+                "html_url": "https://github.com/chemce/Flashback/releases/tag/v0.7",
+                "assets": [
+                    {
+                        "name": "Flashback_Setup_v0.7.exe",
+                        "size": 54000000,
+                        "browser_download_url": "https://github.com/chemce/Flashback/releases/download/v0.7/Flashback_Setup_v0.7.exe",
+                    }
+                ],
+            }
+
+    class FakeClient:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def get(self, *_a, **_kw):
+            return FakeReleaseResp()
+
+    with patch("updater.httpx.AsyncClient", FakeClient):
+        up = test_client.get("/api/app-update?force=true").json()
+        assert up["update_available"] is True
+        assert up["latest_version"] == "0.7"
+        assert up["asset_name"] == "Flashback_Setup_v0.7.exe"
+
 
 
 

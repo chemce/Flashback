@@ -24,6 +24,9 @@
     ragAbortController: null,
     reindexPollTimer: null,
     lastStats: null,
+    searchImageBase64: null,
+    appUpdatePollTimer: null,
+    lastAppUpdateInfo: null,
   };
 
   // -------------------------------------------------------------------------
@@ -47,6 +50,11 @@
     togglePauseLabel: $("togglePauseLabel"),
 
     setupBanner: $("setupBanner"),
+    appUpdateBanner: $("appUpdateBanner"),
+    appUpdateBannerTitle: $("appUpdateBannerTitle"),
+    appUpdateBannerMsg: $("appUpdateBannerMsg"),
+    appUpdateActionBtn: $("appUpdateActionBtn"),
+    dismissAppUpdateBannerBtn: $("dismissAppUpdateBannerBtn"),
     openModelManagerFromBannerBtn: $("openModelManagerFromBannerBtn"),
     dismissSetupBannerBtn: $("dismissSetupBannerBtn"),
     reindexBanner: $("reindexBanner"),
@@ -67,6 +75,12 @@
 
     searchForm: $("searchForm"),
     searchInput: $("searchInput"),
+    imageSearchBtn: $("imageSearchBtn"),
+    imageSearchInput: $("imageSearchInput"),
+    imageSearchPreviewStrip: $("imageSearchPreviewStrip"),
+    imageSearchThumb: $("imageSearchThumb"),
+    imageSearchMeta: $("imageSearchMeta"),
+    clearImageSearchBtn: $("clearImageSearchBtn"),
     clearSearchBtn: $("clearSearchBtn"),
     modeSearchBtn: $("modeSearchBtn"),
     modeAskBtn: $("modeAskBtn"),
@@ -143,6 +157,8 @@
     settingChatSelect: $("settingChatSelect"),
     settingChatManual: $("settingChatManual"),
     settingFastAiMode: $("settingFastAiMode"),
+    settingOcrEnabled: $("settingOcrEnabled"),
+    settingOcrSelect: $("settingOcrSelect"),
     settingAiStructuringEnabled: $("settingAiStructuringEnabled"),
     settingVlmEnabled: $("settingVlmEnabled"),
     settingVlmSelect: $("settingVlmSelect"),
@@ -153,9 +169,13 @@
     saveSettingsBtn: $("saveSettingsBtn"),
     settingsReindexBtn: $("settingsReindexBtn"),
     settingsStructureAllBtn: $("settingsStructureAllBtn"),
+    settingsOcrAllBtn: $("settingsOcrAllBtn"),
     manualPurgeBtn: $("manualPurgeBtn"),
     dedupYoutubeBtn: $("dedupYoutubeBtn"),
     settingsFeedback: $("settingsFeedback"),
+    appUpdateStatusNote: $("appUpdateStatusNote"),
+    checkAppUpdateBtn: $("checkAppUpdateBtn"),
+    settingsUpdateInstallBtn: $("settingsUpdateInstallBtn"),
 
     // Danger / Modals / Toast
     openResetModalBtn: $("openResetModalBtn"),
@@ -928,8 +948,120 @@
     }
   }
 
+  function clearImageSearch({ reloadTimeline = false } = {}) {
+    state.searchImageBase64 = null;
+    if (el.imageSearchInput) el.imageSearchInput.value = "";
+    el.imageSearchPreviewStrip?.classList.add("hidden");
+    if (reloadTimeline && !state.query.trim()) {
+      loadTimeline(false);
+    }
+  }
+
+  function handleImageFileForSearch(file) {
+    if (!file || !file.type || !file.type.startsWith("image/")) {
+      showToast("Veuillez sélectionner un fichier image valide.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rawUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!rawUrl) return;
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 640;
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (w > maxDim || h > maxDim) {
+          const ratio = Math.min(maxDim / w, maxDim / h);
+          w = Math.max(1, Math.round(w * ratio));
+          h = Math.max(1, Math.round(h * ratio));
+        }
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          executeImageSearch(canvas.toDataURL("image/jpeg", 0.8));
+        } catch {
+          executeImageSearch(rawUrl);
+        }
+      };
+      img.onerror = () => executeImageSearch(rawUrl);
+      img.src = rawUrl;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function executeImageSearch(imageDataUrl) {
+    state.searchImageBase64 = imageDataUrl;
+    if (el.imageSearchThumb) el.imageSearchThumb.src = imageDataUrl;
+    if (el.imageSearchMeta) {
+      el.imageSearchMeta.textContent = "Analyse globale par l'IA (sujet, contexte, mots-clés et OCR)...";
+    }
+    el.imageSearchPreviewStrip?.classList.remove("hidden");
+
+    el.resultsSummary.textContent = "Analyse sémantique de l'image en cours...";
+    el.resultsMeta.textContent = "";
+    setSearchLoading(true, {
+      mode: "search",
+      buttonText: "Analyse...",
+      loadingText: "Compréhension de l'image (VLM) & recherche sémantique...",
+      showSkeletons: true,
+    });
+
+    try {
+      const data = await apiFetch("/api/search/image", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        timeoutMs: 90000,
+        body: JSON.stringify({
+          image_base64: imageDataUrl,
+          date_filter: state.dateFilter,
+          type_filter: state.typeFilter,
+          domain_filter: state.domainFilter,
+          tag_filter: state.tagFilter,
+          date_from: state.dateFrom || null,
+          date_to: state.dateTo || null,
+          limit: 40,
+        }),
+      });
+      const items = data.results || [];
+      state.hasMore = false;
+      renderResults(items, { append: false, isSearch: true });
+      el.resultsSummary.textContent = `${items.length} correspondance(s) trouvée(s)`;
+      const vlmCtx = (data.vlm_context || "").trim();
+      const vlmKws = Array.isArray(data.vlm_keywords) ? data.vlm_keywords.slice(0, 6) : [];
+      const ocrPreview = (data.ocr_text || "").replace(/\s+/g, " ").trim();
+      const metaTags = [];
+      if (vlmCtx || vlmKws.length) metaTags.push("Analyse VLM + Sémantique");
+      if (ocrPreview) metaTags.push("OCR");
+      if (!metaTags.length) metaTags.push("Similarité visuelle");
+      el.resultsMeta.textContent = metaTags.join(" · ");
+
+      if (el.imageSearchMeta) {
+        const parts = [];
+        if (vlmCtx) parts.push(`Contexte : ${vlmCtx}`);
+        if (vlmKws.length) parts.push(`Mots-clés : ${vlmKws.join(", ")}`);
+        if (ocrPreview) {
+          parts.push(`Texte lu : « ${ocrPreview.slice(0, 60)}${ocrPreview.length > 60 ? "…" : ""} »`);
+        }
+        el.imageSearchMeta.textContent =
+          parts.length > 0 ? parts.join(" · ") : "Classement par ressemblance visuelle";
+      }
+    } catch (err) {
+      renderEmptyOnError(err.message);
+    } finally {
+      setSearchLoading(false);
+    }
+  }
+
   function runCurrentViewQuery() {
-    if (state.mode === "ask" && state.query.trim()) {
+    if (state.searchImageBase64) {
+      executeImageSearch(state.searchImageBase64);
+    } else if (state.mode === "ask" && state.query.trim()) {
       executeQuickSearch();
     } else if (state.query.trim()) {
       executeQuickSearch();
@@ -1425,6 +1557,7 @@
       { key: "omni", title: "2. Tout-en-un : Chat + Vision (Omni)" },
       { key: "chat", title: "3. Chat / RAG (Synthèse & Assistant local)" },
       { key: "vlm", title: "4. Vision VLM (Description images & vidéos courtes)" },
+      { key: "ocr", title: "5. OCR (Extraction de texte dans les images)" },
     ];
 
     el.mmModelsGrid.innerHTML = "";
@@ -1441,7 +1574,7 @@
         const caps = m.capabilities || [m.category];
         return m.category === mmState.category || caps.includes(mmState.category);
       });
-      if (!items.length) return;
+      if (!items.length && cat.key !== "ocr") return;
 
       const grp = document.createElement("div");
       grp.className = "mm-category-group";
@@ -1453,6 +1586,29 @@
       const list = document.createElement("div");
       list.className = "mm-cat-list";
 
+      if (cat.key === "ocr" && (mmState.category === "all" || mmState.category === "ocr")) {
+        const activeOcr = active.ocr || "windows-ocr";
+        const winActive = activeOcr === "windows-ocr";
+        const winCard = document.createElement("div");
+        winCard.className = "mm-card is-installed";
+        winCard.innerHTML = `
+          <div class="mm-card-top">
+            <div class="mm-card-head">
+              <div class="mm-card-title-row">
+                <strong>Windows OCR (Intégré)</strong>
+                <span class="mm-badge is-installed">${winActive ? "Installé · Actif" : "Installé"}</span>
+              </div>
+              <div class="mm-card-meta">0 Mo · Système Windows · FR / AR / EN</div>
+            </div>
+          </div>
+          <p class="mm-card-desc">Moteur OCR natif de Windows 10/11 : instantané (~0,4 s), sans téléchargement ni surcharge CPU.</p>
+          <div class="mm-card-actions">
+            ${winActive ? "" : `<button type="button" class="btn btn-primary btn-xs" data-mm-activate="windows-ocr">Activer</button>`}
+          </div>
+        `;
+        list.appendChild(winCard);
+      }
+
       items.forEach((m) => {
         const dl = m.download;
         const isDownloading = dl && (dl.status === "queued" || dl.status === "downloading");
@@ -1460,8 +1616,9 @@
         const caps = m.capabilities || [m.category];
         const activeEmbed = caps.includes("embedding") && active.embedding === m.id;
         const activeChat = caps.includes("chat") && active.chat === m.id;
-        const activeVlm = caps.includes("vlm") && active.vlm === m.id;
-        const isActive = activeEmbed || activeChat || activeVlm;
+        const activeVlm = caps.includes("vlm") && active.vlm === m.id && m.category !== "ocr";
+        const activeOcr = caps.includes("ocr") && (active.ocr || "windows-ocr") === m.id;
+        const isActive = activeEmbed || activeChat || activeVlm || activeOcr;
         const activeLabel =
           activeChat && activeVlm ? "Installé · Actif (Chat + VLM)" : "Installé · Actif";
         const checked = mmState.selectedIds.has(m.id);
@@ -1695,6 +1852,7 @@
       reindex: "Ré-indexation de la base",
       pending: "Indexation des éléments en attente",
       vlm: "Analyse visuelle VLM",
+      ocr: "Détection de texte dans les images (OCR)",
       structure: "Structuration IA de la base",
     };
     el.progressLabel.textContent = modeNames[status.mode] || "Traitement en cours...";
@@ -1824,6 +1982,8 @@
       chat_model: el.settingChatManual.value.trim(),
       vlm_enabled: el.settingVlmEnabled.checked,
       vlm_model: el.settingVlmManual.value.trim(),
+      ocr_enabled: el.settingOcrEnabled ? el.settingOcrEnabled.checked : true,
+      ocr_model: el.settingOcrSelect ? el.settingOcrSelect.value : "windows-ocr",
       fast_ai_mode: el.settingFastAiMode.checked,
       ai_structuring_enabled: el.settingAiStructuringEnabled
         ? el.settingAiStructuringEnabled.checked
@@ -1923,6 +2083,28 @@
       el.settingEmbedManual.value = cfg.embedding_model || "";
       el.settingChatManual.value = cfg.chat_model || "";
       el.settingFastAiMode.checked = cfg.fast_ai_mode !== false;
+      if (el.settingOcrEnabled) {
+        el.settingOcrEnabled.checked = cfg.ocr_enabled !== false;
+      }
+      if (el.settingOcrSelect) {
+        try {
+          const localInfo = await apiFetch("/api/models/local");
+          const currentOcr = cfg.ocr_model || "windows-ocr";
+          el.settingOcrSelect.innerHTML = `<option value="windows-ocr">Windows OCR (Intégré · 0 Mo · Très rapide)</option>`;
+          (localInfo.models || []).forEach((m) => {
+            const caps = m.capabilities || [m.category];
+            if (m.installed && caps.includes("ocr")) {
+              const opt = document.createElement("option");
+              opt.value = m.id;
+              opt.textContent = `${m.name} (${formatModelSizeMb(m.size_mb)})`;
+              el.settingOcrSelect.appendChild(opt);
+            }
+          });
+          el.settingOcrSelect.value = currentOcr;
+        } catch {
+          // ignore
+        }
+      }
       if (el.settingAiStructuringEnabled) {
         el.settingAiStructuringEnabled.checked = Boolean(cfg.ai_structuring_enabled);
       }
@@ -1950,6 +2132,144 @@
   }
 
   // -------------------------------------------------------------------------
+  // App Auto-Updater (GitHub Releases)
+  // -------------------------------------------------------------------------
+  function renderAppUpdateState(info) {
+    if (!info) return;
+    state.lastAppUpdateInfo = info;
+
+    const hasUpdate = Boolean(info.update_available);
+    const hasInstaller = Boolean(info.has_installer_ready);
+    const hasDownload = Boolean(info.download_url);
+    const isDl = Boolean(info.downloading);
+    const pct = Number(info.progress_pct || 0);
+
+    if (el.appUpdateStatusNote) {
+      if (info.error) {
+        el.appUpdateStatusNote.textContent = info.error;
+      } else if (isDl) {
+        el.appUpdateStatusNote.textContent = `Téléchargement de la v${info.latest_version} en cours (${pct.toFixed(0)} %)…`;
+      } else if (hasInstaller) {
+        el.appUpdateStatusNote.textContent = `Flashback v${info.latest_version} est prêt à être installé.`;
+      } else if (hasUpdate) {
+        el.appUpdateStatusNote.textContent = `Nouvelle version disponible : v${info.latest_version} (actuelle : v${info.current_version}).`;
+      } else {
+        el.appUpdateStatusNote.textContent = `Votre version (v${info.current_version || "0.6"}) est à jour.`;
+      }
+    }
+
+    if (el.settingsUpdateInstallBtn) {
+      el.settingsUpdateInstallBtn.classList.toggle("hidden", !hasUpdate);
+      el.settingsUpdateInstallBtn.disabled = isDl;
+      el.settingsUpdateInstallBtn.textContent = isDl
+        ? `Téléchargement (${pct.toFixed(0)} %)`
+        : hasInstaller
+          ? "Lancer l'installateur"
+          : hasDownload
+            ? `Télécharger v${info.latest_version}`
+            : "Voir sur GitHub";
+    }
+
+    if (el.appUpdateBanner) {
+      const dismissed = sessionStorage.getItem("flashback_update_dismissed") === info.latest_version;
+      const showBanner = (hasUpdate || isDl || hasInstaller) && !dismissed;
+      el.appUpdateBanner.classList.toggle("hidden", !showBanner);
+      if (el.appUpdateBannerTitle) {
+        el.appUpdateBannerTitle.textContent = hasInstaller
+          ? `Flashback v${info.latest_version} prêt à installer`
+          : `Nouvelle version disponible : Flashback v${info.latest_version}`;
+      }
+      if (el.appUpdateBannerMsg) {
+        el.appUpdateBannerMsg.textContent = isDl
+          ? `Téléchargement en cours : ${pct.toFixed(0)} %`
+          : hasDownload
+            ? `Mise à jour depuis la v${info.current_version} sans perdre vos captures.`
+            : "Consultez la page GitHub pour télécharger cette version.";
+      }
+      if (el.appUpdateActionBtn) {
+        el.appUpdateActionBtn.disabled = isDl;
+        el.appUpdateActionBtn.textContent = isDl
+          ? `${pct.toFixed(0)} %…`
+          : hasInstaller
+            ? "Installer maintenant"
+            : hasDownload
+              ? "Télécharger & installer"
+              : "Voir sur GitHub";
+      }
+    }
+  }
+
+  async function checkAppUpdate({ force = false, notify = false } = {}) {
+    if (el.checkAppUpdateBtn) el.checkAppUpdateBtn.disabled = true;
+    try {
+      const info = await apiFetch(`/api/app-update?force=${force ? "true" : "false"}`);
+      renderAppUpdateState(info);
+      if (notify) {
+        showToast(
+          info.update_available
+            ? `Nouvelle version v${info.latest_version} disponible !`
+            : `Flashback v${info.current_version || "0.6"} est à jour.`
+        );
+      }
+    } catch {
+      // Ignore silent startup check failures when offline
+    } finally {
+      if (el.checkAppUpdateBtn) el.checkAppUpdateBtn.disabled = false;
+    }
+  }
+
+  function startAppUpdatePolling() {
+    if (state.appUpdatePollTimer) return;
+    state.appUpdatePollTimer = setInterval(async () => {
+      try {
+        const info = await apiFetch("/api/app-update?force=false");
+        renderAppUpdateState(info);
+        if (!info.downloading) {
+          clearInterval(state.appUpdatePollTimer);
+          state.appUpdatePollTimer = null;
+          if (info.has_installer_ready) {
+            showToast(`v${info.latest_version} téléchargée ! Lancement de l'installateur...`);
+            await apiFetch("/api/app-update/install", { method: "POST" });
+          } else if (info.error) {
+            showToast(info.error, 4200);
+          }
+        }
+      } catch {
+        clearInterval(state.appUpdatePollTimer);
+        state.appUpdatePollTimer = null;
+      }
+    }, 700);
+  }
+
+  async function handleAppUpdateAction() {
+    const info = state.lastAppUpdateInfo;
+    if (!info) {
+      await checkAppUpdate({ force: true, notify: true });
+      return;
+    }
+    if (info.has_installer_ready) {
+      const res = await apiFetch("/api/app-update/install", { method: "POST" });
+      if (res.status === "launched") {
+        showToast("Installateur lancé.");
+        return;
+      }
+    }
+    if (!info.download_url) {
+      window.open(info.release_url || "https://github.com/chemce/Flashback/releases", "_blank", "noopener");
+      return;
+    }
+    const dl = await apiFetch("/api/app-update/download", { method: "POST" });
+    renderAppUpdateState(dl);
+    if (dl.has_installer_ready) {
+      await apiFetch("/api/app-update/install", { method: "POST" });
+      showToast("Installateur lancé.");
+    } else if (dl.downloading || dl.status === "started") {
+      startAppUpdatePolling();
+      showToast("Téléchargement de la mise à jour démarré...");
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Navigation
   // -------------------------------------------------------------------------
   function switchView(target) {
@@ -1964,6 +2284,7 @@
     el.navSettingsBtn.classList.toggle("active", isSettings);
     if (isSettings) {
       loadSettingsView();
+      checkAppUpdate({ force: false, notify: false });
     }
   }
 
@@ -1998,7 +2319,49 @@
       state.query = "";
       el.searchInput.value = "";
       el.clearSearchBtn.classList.add("hidden");
+      clearImageSearch({ reloadTimeline: false });
       loadTimeline(false);
+    });
+
+    el.imageSearchBtn?.addEventListener("click", () => {
+      el.imageSearchInput?.click();
+    });
+    el.imageSearchInput?.addEventListener("change", () => {
+      const file = el.imageSearchInput.files && el.imageSearchInput.files[0];
+      if (file) handleImageFileForSearch(file);
+    });
+    el.clearImageSearchBtn?.addEventListener("click", () => {
+      clearImageSearch({ reloadTimeline: true });
+    });
+
+    const searchWrap = el.searchInput?.closest(".search-input-wrap");
+    if (searchWrap) {
+      searchWrap.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        searchWrap.classList.add("is-dragover");
+      });
+      searchWrap.addEventListener("dragleave", () => {
+        searchWrap.classList.remove("is-dragover");
+      });
+      searchWrap.addEventListener("drop", (e) => {
+        e.preventDefault();
+        searchWrap.classList.remove("is-dragover");
+        const file = e.dataTransfer?.files?.[0];
+        if (file) handleImageFileForSearch(file);
+      });
+    }
+    el.searchInput?.addEventListener("paste", (e) => {
+      const items = e.clipboardData?.items || [];
+      for (const item of items) {
+        if (item.type && item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            handleImageFileForSearch(file);
+            break;
+          }
+        }
+      }
     });
 
     el.modeSearchBtn.addEventListener("click", () => {
@@ -2127,6 +2490,23 @@
         "/api/structure-all",
         "Structuration IA de toute la base démarrée..."
       );
+    });
+    el.settingsOcrAllBtn?.addEventListener("click", async () => {
+      await triggerBackgroundJob(
+        "/api/ocr-enrich",
+        "Extraction du texte des images (OCR) démarrée..."
+      );
+    });
+    el.checkAppUpdateBtn?.addEventListener("click", () =>
+      checkAppUpdate({ force: true, notify: true })
+    );
+    el.settingsUpdateInstallBtn?.addEventListener("click", handleAppUpdateAction);
+    el.appUpdateActionBtn?.addEventListener("click", handleAppUpdateAction);
+    el.dismissAppUpdateBannerBtn?.addEventListener("click", () => {
+      if (state.lastAppUpdateInfo?.latest_version) {
+        sessionStorage.setItem("flashback_update_dismissed", state.lastAppUpdateInfo.latest_version);
+      }
+      el.appUpdateBanner?.classList.add("hidden");
     });
     el.embedPendingBtn.addEventListener("click", () =>
       triggerBackgroundJob("/api/embed-pending", "Indexation des captures en attente lancée...")
@@ -2424,6 +2804,7 @@
     }
     await refreshHistogram();
     await loadTimeline(false);
+    checkAppUpdate({ force: false, notify: false });
     setInterval(refreshHealth, 12000);
   }
 
