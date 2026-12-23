@@ -2927,7 +2927,7 @@ def test_youtube_transcript_prefers_original_spoken_language():
                         return t
             raise Exception("not found")
 
-    # Video spoken in Arabic (ASR 'ar') also having an English track ('en') -> picks Arabic!
+    # 1. Single ASR track video (Arabic 'ar' + English manual) -> picks Arabic!
     fake_tracks = FakeList(
         [
             FakeTrack("en", False, "Peace be upon you"),
@@ -2944,6 +2944,29 @@ def test_youtube_transcript_prefers_original_spoken_language():
     assert res is not None
     assert res["language"] == "ar"
     assert "السلام عليكم" in res["full_text"]
+
+    # 2. Auto-dubbed video with 21 generated tracks ('ar' alphabetically first, 'en' original via audioTracks) -> picks English!
+    dubbed_tracks = FakeList(
+        [
+            FakeTrack("ar", True, "مرحباً يا رفاق"),
+            FakeTrack("bn", True, "হ্যালো"),
+            FakeTrack("en", True, "Hey guys, Bob here, checking out Wild OS"),
+            FakeTrack("fr", True, "Salut les gars"),
+        ]
+    )
+
+    class FakeDubbedApi:
+        def list(self, _vid):
+            return dubbed_tracks
+
+    with (
+        patch("youtube_handler.YouTubeTranscriptApi", return_value=FakeDubbedApi()),
+        patch("youtube_handler._detect_youtube_original_lang", return_value="en"),
+    ):
+        res2 = youtube_handler.fetch_and_chunk_transcript("yqd8QlGLwgU")
+    assert res2 is not None
+    assert res2["language"] == "en"
+    assert "Wild OS" in res2["full_text"]
 
 
 def test_arabic_definite_article_al_matching_and_cross_lingual_ranking(client):

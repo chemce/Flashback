@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
 import math
 import re
 from typing import Any
 
+import httpx
 from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api._errors import (
     NoTranscriptFound,
@@ -119,11 +121,55 @@ def chunk_transcript_entries(
     }
 
 
+def _extract_json_array_after(text: str, marker: str) -> list[Any] | None:
+    idx = text.find(marker)
+    if idx == -1:
+        return None
+    start = text.find("[", idx + len(marker))
+    if start == -1:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text, start)
+        return obj if isinstance(obj, list) else None
+    except Exception:
+        return None
+
+
+def _detect_youtube_original_lang(video_id: str) -> str | None:
+    """Detect the video's original spoken language from YouTube audioTracks metadata."""
+    try:
+        resp = httpx.get(
+            f"https://www.youtube.com/watch?v={video_id}",
+            headers={"Accept-Language": "en-US,en;q=0.9"},
+            timeout=6.0,
+            follow_redirects=True,
+        )
+        if resp.status_code >= 400:
+            return None
+        page_html = resp.text
+        cap_tracks = _extract_json_array_after(page_html, '"captionTracks":')
+        aud_tracks = _extract_json_array_after(page_html, '"audioTracks":')
+        if not cap_tracks or not aud_tracks:
+            return None
+        for aud in aud_tracks:
+            if not isinstance(aud, dict):
+                continue
+            idxs = aud.get("captionTrackIndices")
+            if isinstance(idxs, list) and idxs and isinstance(idxs[0], int):
+                if 0 <= idxs[0] < len(cap_tracks):
+                    lang = cap_tracks[idxs[0]].get("languageCode")
+                    if isinstance(lang, str) and lang.strip():
+                        return lang.strip().lower()
+    except Exception:
+        return None
+    return None
+
+
 def fetch_and_chunk_transcript(
     video_id: str,
     *,
     chunk_seconds: int = 45,
-    preferred_languages: tuple[str, ...] = ("fr", "ar", "en"),
+    preferred_languages: tuple[str, ...] = ("en", "fr", "ar"),
 ) -> dict[str, Any] | None:
     """Fetch YouTube subtitles preferring the video's original spoken language, and chunk into 45s blocks.
 
@@ -143,10 +189,17 @@ def fetch_and_chunk_transcript(
         all_tracks = list(transcript_list)
 
         selected = None
-        # Prefer manual or auto-generated track in the video's original spoken language (ASR)
-        generated_track = next((t for t in all_tracks if getattr(t, "is_generated", False)), None)
-        if generated_track is not None:
-            orig_lang = (getattr(generated_track, "language_code", "") or "").lower().split("-")[0]
+        generated_tracks = [t for t in all_tracks if getattr(t, "is_generated", False)]
+        orig_lang: str | None = None
+        if len(generated_tracks) == 1:
+            orig_lang = (getattr(generated_tracks[0], "language_code", "") or "").lower().split("-")[0]
+        elif len(generated_tracks) > 1:
+            # Auto-dubbing creates many generated tracks sorted alphabetically; check audioTracks metadata
+            detected = _detect_youtube_original_lang(video_id)
+            if detected:
+                orig_lang = detected.split("-")[0]
+
+        if orig_lang:
             manual_orig = next(
                 (
                     t
@@ -156,7 +209,15 @@ def fetch_and_chunk_transcript(
                 ),
                 None,
             )
-            selected = manual_orig or generated_track
+            gen_orig = next(
+                (
+                    t
+                    for t in generated_tracks
+                    if (getattr(t, "language_code", "") or "").lower().split("-")[0] == orig_lang
+                ),
+                None,
+            )
+            selected = manual_orig or gen_orig
 
         if selected is None:
             try:

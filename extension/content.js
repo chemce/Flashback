@@ -1215,10 +1215,9 @@
     return (document.title || "YouTube").replace(/\s*-\s*YouTube\s*$/i, "").trim();
   }
 
-  function extractCaptionTracksFromHtml(htmlText, expectedVideoId) {
+  function extractJsonArrayFromHtml(htmlText, marker, expectedVideoId) {
     if (!htmlText) return null;
     if (expectedVideoId && !htmlText.includes(expectedVideoId)) return null;
-    const marker = '"captionTracks":';
     const idx = htmlText.indexOf(marker);
     if (idx === -1) return null;
     const startBracket = htmlText.indexOf("[", idx + marker.length);
@@ -1226,7 +1225,7 @@
     let depth = 0;
     let inString = false;
     let escape = false;
-    for (let i = startBracket; i < htmlText.length && i < startBracket + 30000; i++) {
+    for (let i = startBracket; i < htmlText.length && i < startBracket + 60000; i++) {
       const ch = htmlText[i];
       if (inString) {
         if (escape) {
@@ -1261,11 +1260,13 @@
     if (!videoId) return null;
     try {
       let tracks = null;
+      let audioTracks = null;
       const scripts = document.scripts || [];
       for (const s of scripts) {
         const text = s.textContent || "";
         if (text.includes('"captionTracks":') && text.includes(videoId)) {
-          tracks = extractCaptionTracksFromHtml(text, videoId);
+          tracks = extractJsonArrayFromHtml(text, '"captionTracks":', videoId);
+          audioTracks = extractJsonArrayFromHtml(text, '"audioTracks":', videoId);
           if (tracks) break;
         }
       }
@@ -1279,7 +1280,8 @@
           });
           if (pageResp.ok) {
             const html = await pageResp.text();
-            tracks = extractCaptionTracksFromHtml(html, videoId);
+            tracks = extractJsonArrayFromHtml(html, '"captionTracks":', videoId);
+            audioTracks = extractJsonArrayFromHtml(html, '"audioTracks":', videoId);
           }
         } finally {
           clearTimeout(tId);
@@ -1294,24 +1296,44 @@
             t.languageCode.toLowerCase().startsWith(langPrefix) &&
             (!manualOnly || t.kind !== "asr")
         );
-      const titleText = getYouTubeTitle();
-      const titleHasArabic = /[\u0600-\u06ff]/.test(titleText);
-      const asrTrack = tracks.find((t) => t.kind === "asr" && typeof t.languageCode === "string");
-      const asrLang = asrTrack ? asrTrack.languageCode.toLowerCase().split("-")[0] : "";
 
       let chosen = null;
-      if (titleHasArabic) {
-        chosen = pickTrack("ar", { manualOnly: true }) || pickTrack("ar");
+      // YouTube stores the video's original spoken track first in audioTracks[*].captionTrackIndices[0]
+      if (Array.isArray(audioTracks)) {
+        for (const a of audioTracks) {
+          const idxs = a && Array.isArray(a.captionTrackIndices) ? a.captionTrackIndices : null;
+          if (idxs && idxs.length > 0 && Number.isInteger(idxs[0]) && tracks[idxs[0]]) {
+            const origTrack = tracks[idxs[0]];
+            const origLang =
+              typeof origTrack.languageCode === "string"
+                ? origTrack.languageCode.toLowerCase().split("-")[0]
+                : "";
+            chosen = (origLang && pickTrack(origLang, { manualOnly: true })) || origTrack;
+            break;
+          }
+        }
       }
-      if (!chosen && asrLang) {
-        chosen = pickTrack(asrLang, { manualOnly: true }) || asrTrack;
-      }
+
       if (!chosen) {
-        chosen =
-          pickTrack("fr", { manualOnly: true }) ||
-          pickTrack("ar", { manualOnly: true }) ||
-          pickTrack("en", { manualOnly: true }) ||
-          tracks[0];
+        const titleText = getYouTubeTitle();
+        const titleHasArabic = /[\u0600-\u06ff]/.test(titleText);
+        const asrTracks = tracks.filter((t) => t.kind === "asr" && typeof t.languageCode === "string");
+        const singleAsr = asrTracks.length === 1 ? asrTracks[0] : null;
+        const singleAsrLang = singleAsr ? singleAsr.languageCode.toLowerCase().split("-")[0] : "";
+
+        if (titleHasArabic) {
+          chosen = pickTrack("ar", { manualOnly: true }) || pickTrack("ar");
+        }
+        if (!chosen && singleAsrLang) {
+          chosen = pickTrack(singleAsrLang, { manualOnly: true }) || singleAsr;
+        }
+        if (!chosen) {
+          chosen =
+            pickTrack("en", { manualOnly: true }) ||
+            pickTrack("fr", { manualOnly: true }) ||
+            pickTrack("ar", { manualOnly: true }) ||
+            tracks[0];
+        }
       }
       if (!chosen || !chosen.baseUrl) return null;
 
